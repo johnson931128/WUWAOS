@@ -2,13 +2,11 @@
 #include "arch/riscv/clock.h"
 #include "drivers/virtio/gpu.h"
 #include "drivers/virtio/input.h"
-#include "kernel/io/tty.h"
-#include "kernel/proc/terminal_service.h"
 #include "ui/graphics/primitives.h"
 #include "ui/input/keymap.h"
 #include "ui/assets/font_terminal.h"
 #include "ui/terminal/renderer.h"
-#include "ui/terminal/vt.h"
+#include "ui/terminal/session.h"
 
 #define WINDOW_LIMIT 4U
 #define CURSOR_WIDTH 16U
@@ -26,8 +24,7 @@
 #define FEEDBACK_MS 2600UL
 
 typedef struct {
-    TerminalModel terminal;
-    TtyId tty;
+    TerminalSession terminal;
     uint32_t x, y, width, height;
     int allocated;
 } DesktopWindow;
@@ -119,7 +116,7 @@ static void draw_window(uint32_t *framebuffer, unsigned int slot) {
     const uint32_t body_width = window->width - BODY_INSET * 2U;
     const uint32_t body_height = window->height - TITLE_HEIGHT - BODY_INSET * 2U;
     graphics_fill_rect(framebuffer, body_x, body_y, body_width, body_height, 0x00131b25U);
-    terminal_renderer_draw_viewport(framebuffer, &window->terminal, body_x, body_y,
+    terminal_renderer_draw_viewport(framebuffer, &window->terminal.model, body_x, body_y,
         body_width, body_height, focused);
     for (unsigned int line = 0; line < 3U; ++line) {
         const uint32_t inset = 5U + line * 4U;
@@ -229,10 +226,7 @@ static void remove_window_order(unsigned int slot) {
 static void close_window(unsigned int slot) {
     DesktopWindow *window = &windows[slot];
     mark_window_dirty(window);
-    if (window->tty) {
-        (void)tty_session_close(window->tty);
-        tty_release(window->tty);
-    }
+    terminal_session_close(&window->terminal);
     remove_window_order(slot);
     *window = (DesktopWindow){0};
     if (focused_slot == (int)slot) {
@@ -243,8 +237,10 @@ static void close_window(unsigned int slot) {
     if (resize_slot == (int)slot) resize_slot = -1;
 }
 
-static void feed_text(TerminalModel *terminal, const char *text) {
-    while (*text) terminal_model_feed(terminal, (unsigned char)*text++);
+static void desktop_terminal_output(TtyId id, void *context, const unsigned char *bytes, size_t length) {
+    DesktopWindow *window = context;
+    if (window && window->allocated && terminal_session_output(&window->terminal, id, bytes, length))
+        mark_window_dirty(window);
 }
 
 static void create_window(void) {
@@ -258,19 +254,13 @@ static void create_window(void) {
         .height = DEFAULT_WINDOW_HEIGHT, .allocated = 1 };
     if (window->x + window->width > GPU_WIDTH) window->x = GPU_WIDTH - window->width;
     if (window->y + window->height > GPU_HEIGHT) window->y = GPU_HEIGHT - window->height;
-    terminal_model_init(&window->terminal);
-    feed_text(&window->terminal, "WUWAOS Terminal\n");
     z_order[z_count++] = (uint8_t)slot;
     focus_window((int)slot);
 
-    TtyId id = TTY_ID_INVALID;
-    const long pid = process_start_gui_terminal(desktop_terminal_output, window, &id);
-    if (pid < 0) {
-        feed_text(&window->terminal, "Unable to start shell: process table or memory is full.\n");
-        set_feedback("Unable to start shell for new window");
-    } else {
-        window->tty = id;
+    if (terminal_session_open(&window->terminal, desktop_terminal_output, window)) {
         set_feedback("Terminal window opened");
+    } else {
+        set_feedback("Unable to start shell for new window");
     }
     mark_window_dirty(window);
 }
@@ -278,8 +268,8 @@ static void create_window(void) {
 static void handle_key(const InputMessage *message) {
     unsigned char bytes[3];
     const size_t length = ui_keymap_translate(message->code, message->value != 0, bytes);
-    if (length && window_slot_valid(focused_slot) && windows[focused_slot].tty)
-        (void)tty_input_push(windows[focused_slot].tty, bytes, length);
+    if (window_slot_valid(focused_slot))
+        terminal_session_input(&windows[focused_slot].terminal, bytes, length);
 }
 
 static void move_or_resize_window(void) {
@@ -370,9 +360,7 @@ void desktop_poll(void) {
 
     for (unsigned int slot = 0; slot < WINDOW_LIMIT; ++slot) {
         DesktopWindow *window = &windows[slot];
-        if (window->allocated && window->tty && !tty_session_active(window->tty)) {
-            tty_release(window->tty);
-            window->tty = TTY_ID_INVALID;
+        if (window->allocated && terminal_session_reap(&window->terminal)) {
             set_feedback("Terminal session ended");
         }
     }
@@ -400,16 +388,3 @@ void desktop_poll(void) {
 }
 
 int desktop_event_source_active(void) { return cursor_visible && gpu_is_enabled(); }
-
-int desktop_terminal_visible(void) {
-    for (unsigned int slot = 0; slot < WINDOW_LIMIT; ++slot)
-        if (windows[slot].allocated) return 1;
-    return 0;
-}
-
-void desktop_terminal_output(TtyId id, void *context, const unsigned char *bytes, size_t length) {
-    DesktopWindow *window = context;
-    if (!window || !window->allocated || id != window->tty || !bytes) return;
-    for (size_t i = 0; i < length; ++i) terminal_model_feed(&window->terminal, bytes[i]);
-    mark_window_dirty(window);
-}

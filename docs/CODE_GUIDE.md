@@ -76,7 +76,7 @@ flowchart LR
 | bootloader/boot.c | 以唯讀 VirtIO 磁碟存取定位 `/boot/kernel.elf`，驗證 ELF 後啟動核心 |
 | arch/riscv/entry.S | 核心初始入口、stack（堆疊）、BSS（零初始化資料） |
 | kernel/boot/main.c | 串接核心初始化與第一個行程 |
-| ui/boot/splash.c / splash.h | WUWAOS 文字圖案、中央向兩側展開、開機短暫延遲 |
+| ui/boot/splash.c / splash.h | 輸出一次完整的 WUWAOS 字樣，接著立即繼續開機 |
 | drivers/uart/uart.c / uart.h | UART（序列埠）MMIO 字元收發 |
 | kernel/io/console.c / console.h | 核心一般輸出與 UART/GUI route |
 | kernel/io/diagnostic.h | Block/GPU/FS 共用格式化 UART 診斷，不依賴 GUI |
@@ -109,6 +109,7 @@ flowchart LR
 | ui/desktop/desktop.c / desktop.h | 固定四個 Terminal window slots、z-order/focus、drag/resize、mouse cursor 與 dirty composition |
 | ui/terminal/vt.c / vt.h | ANSI 控制碼 parser、cursor/colors、normal/alternate cell model；不依賴 driver/kernel services |
 | ui/terminal/renderer.c / renderer.h | 將 VT cells、glyph 與 terminal cursor 繪到 framebuffer viewport；固定 100×30 model 只裁切顯示，不改 TTY 尺寸 |
+| ui/terminal/session.c / session.h | 建立與關閉圖形終端工作階段、轉送鍵盤輸入、把 TTY 輸出餵給 VT |
 | ui/graphics/primitives.c / primitives.h | framebuffer rectangle、wallpaper、glyph、text、logo 與 Terminal icon primitives |
 | ui/input/keymap.c / keymap.h | VirtIO key code 到 US keyboard/ANSI bytes 的映射與 modifier 狀態 |
 | ui/assets/font_terminal.h | WUWAOS Terminal 字型：由 Cascadia Mono 衍生的 ASCII 8×16 灰階字形，每像素 4-bit 覆蓋率 |
@@ -158,7 +159,7 @@ la 是載入位址的偽指令；__ 開頭符號由 linker（連結器）決定�
 
 ## 4. main.c 與 console.c
 
-kernel_main 先 trap_init、boot_splash、輸出啟動文字與 block_init_from_fdt；再從 FDT 探測 GPU、tablet 與 keyboard，將找到的 VirtIO MMIO 頁登記給 vm_init。GPU 初始化後啟用 input queue，再畫桌面圖示，避免 keyboard 尚未 ready 時漏掉 Terminal icon。沒有三種圖形／輸入裝置時，原本的 UART shell 流程不變。timer_init 查詢 OpenSBI TIME、清除舊事件並開啟 STIE；首次派發設定 50 ms deadline，sret 返回使用者模式後允許搶占。
+`kernel_main` 安裝 trap 入口並輸出開機字樣，再由 `probe_boot_devices` 探測中斷控制器、磁碟及圖形與輸入裝置，為 `vm_init` 登記 MMIO 頁。`start_desktop` 初始化 GPU 與輸入裝置，再繪製桌面第一幀，讓桌面在繪製圖示時已知道鍵盤是否就緒。`start_kernel_services` 初始化 TTY、嘗試掛載 WUFS，接著啟用中斷、計時器與行程管理。圖形與輸入都就緒時，核心註冊桌面事件，最後啟動排程。`timer_init` 查詢 OpenSBI TIME、清除舊事件並啟用 STIE。首次派發設定 50 ms deadline，`sret` 返回使用者模式後允許搶占。
 UART 位址固定 0x10000000，LSR（線路狀態暫存器）offset 5：bit 5 可寫入字元，bit 0 有收到的字元。
 
 - console_putc 使用 kernel 的 GUI route，否則經 `drivers/uart/uart.c` 輸出；UART driver 輪詢可寫狀態後再寫 offset 0。UART 換行由 `kernel/io/console.c` 在輸出前補 CR（回車）。
@@ -171,12 +172,8 @@ UART 位址固定 0x10000000，LSR（線路狀態暫存器）offset 5：bit 5 �
 ### 開機圖案：ui/boot/splash.c / splash.h
 
 boot_splash 在進入使用者模式前，用 W／U／A／O／S 的 5×7 bitmaps（位元字形）及索引序列組成 WUWAOS。每個點占兩欄空格，利用 ANSI 256 色背景填出實心筆畫，不依賴 UTF-8 字型；七行由螢光黃綠漸變到薄荷綠。加上字母間兩欄間距，圖案 7×70、左側留白 5 欄。
-以中點 35 為中心，radius（揭露半徑）由 1 增至 35，只填入 [35-radius, 35+radius) 內的有效字形像素，其餘輸出預設背景空格；每格增加左右各一欄。填色狀態改變時才輸出顏色控制碼，行尾與動畫結束重設，避免 shell 被染色。
-每格固定 O(H×W)，共 35 格，沒有配置動態記憶體。這是逐欄揭露圖案，不是變更終端字型或縮放。
-ANSI（終端控制碼）ESC[2J 清屏、ESC[H 回到起點重繪，ESC[?25l/h 隱藏／還原游標；最終字樣保留在 shell 上方。
-clock.h 的 clock_ticks 共用 rdtime（讀取硬體時間計數器指令），pause_ms 以 clock_ms_ticks 換算每格 32 ms、最後 200 ms，預定延遲合計約 1.32 秒，另加序列輸出時間。動畫發生在 timer_init 前，沒有在動畫中開啟計時器中斷。現行字形驗收見 [Spec 13](./SPEC-13-block-splash.md)，共用時鐘重構見 Spec 15。
-此處沒有啟用 timer interrupt（計時器中斷），也不新增延遲 syscall；忙等只發生於開機期間。尚未從 DTB（硬體描述資料）解析時基，限目前 QEMU virt 平台。
-不支援 ANSI 的輸出環境可能顯示控制碼；小於 80 欄可能換行影響動畫，非本次驗收範圍。
+
+ANSI 終端控制碼 ESC[2J 清除韌體輸出，ESC[H 將游標移回起點。每一列只畫一次，填色狀態改變時才輸出顏色控制碼。字樣輸出完畢便還原顏色與游標，直接繼續核心初始化，字樣保留在 shell 上方。舊版展開動畫與字形驗收見 [Spec 13](./SPEC-13-block-splash.md)。
 
 ### VirtIO GPU 桌面：drivers/virtio、ui/ 與 kernel/io/tty
 
@@ -190,7 +187,7 @@ runtime 命令 malformed、失敗或逾時後，`gpu_poll` 先要求 VirtIO rese
 
 目前原始碼移除了視窗右移 6、下移 8 像素的實心陰影；四視窗合成、背景還原與 dirty rectangle 以各視窗本體寬高為界。互動驗收尚未執行；既有圖片及 portable v1 仍保留先前外觀，見 [Spec 30 後續調整](./SPEC-30-graphical-terminal.md#移除視窗硬陰影)。
 
-`drivers/virtio/input.c` 消化 tablet/keyboard event queue，累積 ABS_X／ABS_Y，到 SYN_REPORT 才交出完整 pointer 座標；US key code 到字元/ANSI bytes 的轉譯由 `ui/input/keymap.c` 負責。`ui/desktop/desktop.c` 有固定上限 4 個 window slot，每個保存獨立 TerminalModel、TTY handle 與 geometry；z-order 陣列由底至頂，滑鼠由頂至底 hit-test，鍵盤只送 focused endpoint。點 Terminal icon 建立新 parent PID 為 0 的 shell；點 body/title 置頂並 focus，title 可拖曳，resize grip 可在有界尺寸內縮放。畫面先以 wallpaper、可見視窗和 cursor 次序軟體合成，再送 GPU；移動／遮擋先採整畫面 dirty 確保背景正確。
+`drivers/virtio/input.c` 累積 tablet 的 ABS_X／ABS_Y，到 SYN_REPORT 才交付完整座標。`ui/input/keymap.c` 將 US key code 轉為字元或 ANSI bytes。桌面管理最多四個視窗的位置、焦點與堆疊順序，從最上層進行滑鼠命中測試。每個視窗的 `TerminalSession` 管理自己的 VT 與 TTY。點 Terminal 圖示時，工作階段透過核心服務建立 parent PID 為 0 的 shell，接收焦點視窗的鍵盤輸入，並在 TTY 輸出時通知桌面重繪。視窗可置頂、拖曳或調整尺寸。桌面依序合成桌布、可見視窗與游標，再將需要更新的區域交給 GPU。
 
 `kernel/io/tty.c` 擁有 generation handle 對應的 per-endpoint input/output queues、raw owner、CR/LF 狀態與 session refs；UART 使用固定 endpoint。`kernel/io/io.c` 以 `OFD_TTY` 保存 handle，dup/fork 共用 OFD refs，fd 0/1/2 可路由到 endpoint。每個視窗的 output consumer/context 只更新自己的 TerminalModel；`terminal_renderer_draw_viewport` 將固定 100×30 cell model 裁切到可調整大小的視窗內容，沒有改變 TTY 尺寸，也沒有 resize ABI／SIGWINCH。關閉按鈕會 close session、detach callback 並釋放 UI owner ref；已持有 OFD 的 shell 收到 endpoint 關閉錯誤並退出，OFD refs 歸零後 endpoint slot 才能回收。shell 自行 exit 時 desktop poll 偵測 inactive session 並釋放 UI ref。`kernel/proc/process.c` 不 include UI header；process loop 輪詢順序保留 I/O、Block、UI。視窗仍限 4 個；TTY 是自製 endpoint，非 POSIX PTY，沒有 clipboard、job control 或 Ctrl+C。多視窗 runtime/視覺驗證 NOT_RUN。
 

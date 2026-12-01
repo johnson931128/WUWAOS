@@ -14,28 +14,38 @@
 #include "kernel/io/tty.h"
 #include "kernel/proc/event_hooks.h"
 
-void kernel_main(unsigned long hart_id, const void *fdt) {
-    trap_init();
-    boot_splash();
-    console_puts("WUWAOS booting...\n");
-    console_puts("[trap] Direct entry installed\n");
+typedef struct {
+    int block_ready;
+    int gpu_found;
+    int input_found;
+} BootDevices;
+
+static BootDevices probe_boot_devices(unsigned long hart_id, const void *fdt) {
+    BootDevices devices;
     (void)irq_probe(fdt, hart_id);
     for (unsigned int i = 0; i < irq_mmio_count(); ++i) vm_map_mmio(irq_mmio_base(i));
-    const int block_ready = block_init_from_fdt(fdt) == 0;
+    devices.block_ready = block_init_from_fdt(fdt) == 0;
     for (unsigned int i = 0; i < block_mmio_count(); ++i) vm_map_mmio(block_mmio_base(i));
-    const int gpu_found = gpu_probe(fdt) == 0;
-    if (gpu_found) vm_map_mmio(gpu_mmio_base());
-    const int input_found = input_probe(fdt) == 0;
-    if (input_found) {
+    devices.gpu_found = gpu_probe(fdt) == 0;
+    if (devices.gpu_found) vm_map_mmio(gpu_mmio_base());
+    devices.input_found = input_probe(fdt) == 0;
+    if (devices.input_found) {
         for (unsigned int i = 0; i < input_device_count(); ++i) {
             if (input_mmio_base(i)) vm_map_mmio(input_mmio_base(i));
         }
     }
-    vm_init(fdt);
-    const int desktop_ready = gpu_found && gpu_init() == 0;
+    return devices;
+}
+
+static int start_desktop(const BootDevices *devices) {
+    const int display_ready = devices->gpu_found && gpu_init() == 0;
     input_set_pointer_bounds(GPU_WIDTH - 1U, GPU_HEIGHT - 1U);
-    const int tablet_ready = input_found && input_init() == 0;
-    if (desktop_ready) desktop_draw();
+    const int input_ready = devices->input_found && input_init() == 0;
+    if (display_ready) desktop_draw();
+    return display_ready && input_ready;
+}
+
+static void start_kernel_services(int block_ready) {
     tty_init();
     if (block_ready && fs_init() < 0) {
         console_puts("[fs] Disk present but WUFS could not be mounted\n");
@@ -45,7 +55,19 @@ void kernel_main(unsigned long hart_id, const void *fdt) {
     irq_start();
     timer_init();
     process_init();
-    if (desktop_ready && tablet_ready) {
+}
+
+void kernel_main(unsigned long hart_id, const void *fdt) {
+    trap_init();
+    boot_splash();
+    console_puts("WUWAOS booting...\n");
+    console_puts("[trap] Direct entry installed\n");
+
+    const BootDevices devices = probe_boot_devices(hart_id, fdt);
+    vm_init(fdt);
+    const int desktop_interactive = start_desktop(&devices);
+    start_kernel_services(devices.block_ready);
+    if (desktop_interactive) {
         process_register_ui_events(desktop_poll, desktop_event_source_active);
         desktop_start_cursor();
     }

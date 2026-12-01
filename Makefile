@@ -12,7 +12,7 @@ KERNEL_SOURCES := \
 	kernel/syscall/syscall.c kernel/exec/elf.c kernel/io/io.c ui/boot/splash.c \
 	drivers/virtio/block.c drivers/virtio/gpu.c ui/desktop/desktop.c drivers/virtio/input.c \
 	kernel/fs/fs.c kernel/fs/path.c kernel/lib/memory.c kernel/io/tty.c \
-	ui/graphics/primitives.c ui/terminal/vt.c ui/terminal/renderer.c ui/input/keymap.c
+	ui/graphics/primitives.c ui/terminal/vt.c ui/terminal/renderer.c ui/terminal/session.c ui/input/keymap.c
 KERNEL_ASM_SOURCES := arch/riscv/entry.S arch/riscv/trap.S arch/riscv/swtch.S kernel/exec/user_image.S
 KERNEL_OBJECTS := $(patsubst %.S,build/obj/%.asm.o,$(KERNEL_ASM_SOURCES)) $(patsubst %.c,build/obj/%.o,$(KERNEL_SOURCES))
 BOOT_OBJECTS := build/obj/bootloader/entry.asm.o build/obj/bootloader/boot.o build/obj/drivers/uart/uart.o
