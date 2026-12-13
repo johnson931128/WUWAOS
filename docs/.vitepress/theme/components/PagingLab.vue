@@ -1,5 +1,6 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, ref, watch } from 'vue'
+import { computed, ref, watch } from 'vue'
+import { usePlayback } from '../composables/usePlayback'
 import StepTimeline from './StepTimeline.vue'
 
 type Outcome = 'success' | 'failure'
@@ -90,11 +91,10 @@ const makeFrames = (outcome: Outcome): Frame[] => {
 }
 
 const scenario = ref<Outcome>('success')
-const index = ref(0)
-const playing = ref(false)
-let timer: ReturnType<typeof setInterval> | undefined
 
 const frames = computed(() => makeFrames(scenario.value))
+const { index, playing, previous, next, reset, togglePlay, stop, seek } =
+  usePlayback(computed(() => frames.value.length), 1400)
 const current = computed(() => frames.value[index.value])
 const explanation = computed(() => ({
   choose: { why: 'FIFO 按 arrival 選最早且未 pin 的常駐頁；pinned 頁會略過。', changes: '選定 victim，尚未撤銷 PTE 或寫入磁碟。', source: 'vm.c · evict_one' },
@@ -110,43 +110,7 @@ const isFirst = computed(() => index.value === 0)
 const isLast = computed(() => index.value === frames.value.length - 1)
 const progress = computed(() => `${index.value + 1} / ${frames.value.length}`)
 
-function stop() {
-  playing.value = false
-  if (timer !== undefined) clearInterval(timer)
-  timer = undefined
-}
-
-function reset() {
-  stop()
-  index.value = 0
-}
-
-function next() {
-  stop()
-  if (index.value < frames.value.length - 1) index.value += 1
-}
-
-function previous() {
-  stop()
-  if (index.value > 0) index.value -= 1
-}
-
-function play() {
-  if (isLast.value) index.value = 0
-  if (playing.value) return
-  playing.value = true
-  timer = setInterval(() => {
-    if (index.value >= frames.value.length - 1) {
-      stop()
-      return
-    }
-    index.value += 1
-    if (index.value >= frames.value.length - 1) stop()
-  }, 1400)
-}
-
 watch(scenario, reset)
-onBeforeUnmount(stop)
 </script>
 
 <template>
@@ -168,7 +132,7 @@ onBeforeUnmount(stop)
     <div class="lab-controls" aria-label="互動播放控制">
       <button type="button" :disabled="isFirst" aria-label="回到上一步" @click="previous">上一步</button>
       <button type="button" :disabled="isLast" aria-label="前進一步" @click="next">下一步</button>
-      <button type="button" :disabled="playing" aria-label="播放步驟" @click="play">播放</button>
+      <button type="button" :disabled="playing" aria-label="播放步驟" @click="togglePlay">播放</button>
       <button type="button" :disabled="!playing" aria-label="暫停播放" @click="stop">暫停</button>
       <button type="button" aria-label="重設情境" @click="reset">重設</button>
       <span class="step-count" aria-label="目前步數">{{ progress }}</span>
@@ -211,7 +175,7 @@ onBeforeUnmount(stop)
     </div>
     <p class="sr-status" aria-live="polite" aria-atomic="true">步驟 {{ progress }}：{{ current.title }}。{{ current.result }}</p>
     <p class="lab-footnote">固定教學資料，不是即時 QEMU trace。FIFO 掃描範圍包括最多 16 個 process 與 exec 備用空間；核心頁及 page table 不置換。</p>
-    <StepTimeline :frames="frames" :current="index" label="換頁流程時間線" @seek="(i) => { stop(); index = i }" />
+    <StepTimeline :frames="frames" :current="index" label="換頁流程時間線" @seek="seek" />
   </section>
 </template>
 

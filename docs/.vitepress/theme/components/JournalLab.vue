@@ -1,5 +1,6 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, ref, watch } from 'vue'
+import { computed, ref } from 'vue'
+import { usePlayback } from '../composables/usePlayback'
 import StepTimeline from './StepTimeline.vue'
 
 type Snapshot = {
@@ -53,38 +54,17 @@ const scenarios: Scenario[] = [
   { id: 'checkpoint', label: 'checkpoint 失敗與條件式 replay', frames: checkpointFrames },
 ]
 const selectedId = ref(scenarios[0].id)
-const index = ref(0)
-const playing = ref(false)
-let timer: ReturnType<typeof setInterval> | undefined
 const selected = computed(() => scenarios.find((scenario) => scenario.id === selectedId.value) ?? scenarios[0])
+const { index, playing, previous, next, reset, togglePlay, seek } =
+  usePlayback(computed(() => selected.value.frames.length), 1450)
 const frame = computed(() => selected.value.frames[index.value])
 const first = computed(() => index.value === 0)
 const last = computed(() => index.value === selected.value.frames.length - 1)
 
-function stop() {
-  playing.value = false
-  if (timer !== undefined) clearInterval(timer)
-  timer = undefined
+function chooseScenario(id: string) {
+  reset()
+  selectedId.value = id
 }
-function goTo(nextIndex: number) {
-  index.value = Math.max(0, Math.min(selected.value.frames.length - 1, nextIndex))
-  if (last.value) stop()
-}
-function previous() { stop(); goTo(index.value - 1) }
-function next() { stop(); goTo(index.value + 1) }
-function reset() { stop(); index.value = 0 }
-function chooseScenario(id: string) { stop(); selectedId.value = id; index.value = 0 }
-function togglePlayback() {
-  if (playing.value) { stop(); return }
-  if (last.value) index.value = 0
-  playing.value = true
-  timer = setInterval(() => {
-    if (index.value >= selected.value.frames.length - 1) stop()
-    else goTo(index.value + 1)
-  }, 1450)
-}
-watch(selectedId, stop)
-onBeforeUnmount(stop)
 </script>
 
 <template>
@@ -98,7 +78,7 @@ onBeforeUnmount(stop)
     </div>
     <div class="controls" role="group" aria-label="transaction 播放控制">
       <button type="button" :disabled="first" aria-label="上一步" @click="previous">← 上一步</button>
-      <button type="button" :aria-label="playing ? '暫停播放' : '播放步驟'" @click="togglePlayback">{{ playing ? 'Ⅱ 暫停' : '▶ 播放' }}</button>
+      <button type="button" :aria-label="playing ? '暫停播放' : '播放步驟'" @click="togglePlay">{{ playing ? 'Ⅱ 暫停' : '▶ 播放' }}</button>
       <button type="button" :disabled="last" aria-label="下一步" @click="next">下一步 →</button>
       <button type="button" @click="reset">重設</button>
     </div>
@@ -130,7 +110,7 @@ onBeforeUnmount(stop)
     </div>
     <p class="lab-footnote">commit header 一旦開始寫入，後續錯誤保守回 ERR_UNCERTAIN。有效 committed journal 可在 reboot redo；撕裂或無效 header 會拒絕掛載，不保證每個 uncertain 都能 replay。header_attempted 對應核心欄位；commitDurable 是此教學模型依 commit 後狀態推導的標記。</p>
     <p class="sr-status" aria-live="polite">{{ selected.label }}，步驟 {{ index + 1 }}／{{ selected.frames.length }}：{{ frame.stage }}。{{ playing ? '正在播放' : '播放已停止' }}</p>
-    <StepTimeline :frames="selected.frames" :current="index" label="Journal transaction timeline" @seek="(i) => { stop(); index = i }" />
+    <StepTimeline :frames="selected.frames" :current="index" label="Journal transaction timeline" @seek="seek" />
   </section>
 </template>
 

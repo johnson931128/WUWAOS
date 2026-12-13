@@ -1,17 +1,50 @@
-# WUWAOS — Agent Guidelines
+# WUWAOS 開發指引
 
-本檔案適用於 WUWAOS Repository 中的 AI Coding Agents（包含 Claude Code、Codex）。
-本專案的 **網站** 是一份清楚、易讀、具圖像與簡單動畫的作業系統教材，不是 Dashboard 或複雜 OS 模擬器。下列 UI 規範主要適用於 `docs/`；未經明確要求，不要修改 OS 核心功能。
+適用於整個 repository。WUWAOS 是以 C11 和 RISC-V 組合語言實作的教學作業系統，目標平台為 QEMU virt、RV64、128 MiB RAM。網站是搭配核心原始碼的教材。以下核心、測試與 Git 規則適用全案，網站設計規則只適用於 `docs/`。
 
-## 決策與事前確認（最高優先級）
+## 工作前先定位範圍
 
-**凡是需要選擇、判斷或取捨的事項，都必須先提出方案並詢問使用者；取得明確答覆後，才能實作。** 這項規則優先於其他文件中「自行決定設計方向」、「直接實作」、「不必詢問」等一般指示。不得把未回覆視為同意。
+- 先檢查 `git status -sb`、最近的提交及相關程式碼。從 `README.md` 找啟動方式，從 `docs/CODE_GUIDE.md` 找模組入口，從 `planning/plan_current.md` 找驗收缺口。歷史 Spec 保留當時的設計，現況以目前程式碼和可重現測試為準。
+- 本次明確授權的範圍可直接執行，包含必要的測試、機械性修改與相依呼叫點。若有未決的技術或設計取捨，先列出具體選項、影響與推薦方案，取得明確答覆後再實作。範圍擴大、新依賴、刪除既有功能、改動 ABI 或磁碟格式都屬於重要取捨。未回覆不表示同意。
+- 只在 `main` 工作。保留既有未提交修改，不擅自建立 branch、PR 或 worktree，不 force push。commit、push 與網站部署依當次授權分開處理。推送前核對遠端進度及 `git diff --check`。
+- 若任務是教學，先用一個具體情境說明硬體或 OS 行為，讓學習者推演狀態變化。要求先學後寫時，等確認理解再實作，接著逐段對照原始碼與測試。直接交付實作的任務照指定範圍執行。
 
-- **先給可視化參考，再改 UI**：凡涉及頁面 Layout、元件位置／排列、色彩搭配、字體風格、Icon／插畫／圖片、動畫形式、導覽方式等設計決策，先提出至少一個能實際比較的 **Layout 草圖、Wireframe、Mockup、截圖或圖片／網站範例連結**。遇到多種合理方向時，提供 2–3 個明確差異的選項、優缺點與推薦方案，並詢問選擇。
-- **避免只用文字空談設計**：盡量提供可看的畫面；若工具無法產生圖像，至少提供結構清楚的版面草圖與可開啟的真實參考網址，並明確說明尚非完成畫面。禁止宣稱不存在的截圖或 Preview 已完成。
-- **動手前確認範圍與關鍵選擇**：重要的技術／設計取捨、額外依賴、素材選擇、修改範圍擴大、刪除／替換既有內容，以及是否部署或提交，若當次指示未明確授權，均須先詢問。禁止擅自建立 Branch、PR 或 Worktree。
-- **確認後依已核准方案執行**：使用者已明確指定的項目不用重複詢問；不需要把純機械性操作拆成無數問題。但若實作途中產生新的未核准選擇，**停在該決策點**，呈現具體選項與視覺參考，等待回覆再繼續。
-- **不得以效率為由跳過審查**：AI 不能自行選定主視覺、版型、風格或動效並直接提交。對 UI 的設計稿／圖片參考，應優先在正式修改程式碼之前供使用者評估。
+## 模組責任與相容性
+
+| 位置 | 修改前應確認的邊界 |
+| --- | --- |
+| `bootloader/`、`arch/riscv/` | Flash 載入器獨立連結。核心入口、trap frame、context 和 linker script 的位置、對齊與容量限制須一致。 |
+| `kernel/boot/`、`drivers/` | 啟動時以 `fdt_open` 建立索引。VirtIO MMIO 探測和佇列位址寫入共用 `drivers/virtio/mmio.*`，各驅動自行協商功能、管理 DMA 與復原。 |
+| `kernel/proc/`、`kernel/ipc/` | PCB 持有共用資源，TCB 持有執行與等待狀態。各 hart 有獨立 current 與 scheduler stack。就緒佇列共用，執行時由核心全域鎖保護。追蹤入列、取消、喚醒、退出與回收順序。 |
+| `kernel/mm/` | 變更映射時核對 PTE、頁框引用與 pin、COW、swap 失敗回復和跨 hart TLB 失效。 |
+| `kernel/fs/`、`kernel/io/` | 保留 WUFS 版本相容性、journal 提交順序、目錄與 inode 一致性。核對 FD/OFD 引用、pipe 兩端關閉、TTY session 與錯誤傳遞。 |
+| `include/`、`kernel/syscall/`、`kernel/exec/`、`user/` | 由 syscall 編號一路核對核心分派、使用者包裝與 shell。保留 ELF 配置、回傳值、使用者映像大小及既有 CLI。 |
+| `ui/`、`docs/` | 前者是核心內桌面，後者是 VitePress 教材。核心透過 TTY 和事件介面連接桌面。網站工作不連帶修改核心。 |
+
+優先消除重複的規則與狀態管理。抽取共用函式前先核對錯誤碼、資源所有權、鎖定範圍、可否阻塞及失敗清理。避免為了縮短程式碼改變執行順序。保留組合語言入口、回呼、測試探針和單獨連結的工具所需符號。
+
+## 建置與驗證
+
+在專案根目錄執行與修改相關的檢查。Windows 可經 WSL Ubuntu 執行。主機測試可指定 `HOST_CC=gcc`，交叉編譯使用 Clang、LLD 和 LLVM 工具。
+
+| 變更 | 驗證方式 |
+| --- | --- |
+| 核心、驅動、使用者程式或 Makefile | `make -j4 all build/kernel-disk.elf build/boot-flash.img`。確認增量建置、映像名稱、連結順序與大小限制。 |
+| TCB、排程、同步、裝置探索、WUFS | `make test-host` 執行四組原生測試。`test-kmutex` 只驗證獨立原型，執行期的 FS 和 VM 使用 KernelGate。 |
+| 開機、執行緒、TTY、桌面 | `python3 -B tools/test_thread_stage_a.py`。涉及 GPU／輸入時加 `--gui`。 |
+| CLI、WUFS、pipe、多 hart | `python3 -B tools/test_kernel_cli.py`。共用 QEMU、序列埠和 QMP 操作放在 `tools/qemu_guest.py`。 |
+| VM、COW、swap | `make test-cow`。需要 QEMU 和 llvm-nm。 |
+| 核心鎖效能 | `python3 -B tools/benchmark_bkl.py --harts 1 2 3 4`。記錄環境、迭代次數、吞吐量、競爭比例和等待時間。 |
+| 教材與網站 | `npm ci` 後執行 `npm run docs:build`。互動改動另檢查實際操作。 |
+
+- 使用獨立測試映像。不要對使用中的磁碟執行主機寫入，不要遞迴刪除 `build/`。保留既有磁碟、swap、日誌和 portable 環境。
+- 分開報告建置、主機測試、QEMU、瀏覽器與部署結果。未執行標示 `NOT_RUN`，失敗記錄重現方法和原因。不要把歷史紀錄或教學動畫當成本次實測。
+- 變更模組責任或可見行為時同步更新現行文件與來源連結。保留歷史驗收紀錄。
+
+## 網站設計前的確認
+
+- 版面、配色、字型、插圖、動畫或導覽有新設計時，先提供可檢視的草圖、截圖或實際參考連結。多種方向可行時列出 2–3 個選項及優缺點。取得選擇後才動手，避免擅自替換架構圖或教材內容。
+- 保留 VitePress、Vue、SVG、導覽與原始碼連結。優先共用既有元件和 `usePlayback`。視覺調整後檢查桌機和窄螢幕的字級、圖解、溢出、鍵盤操作及減少動態效果設定。
 
 ## 網站設計方向
 
@@ -49,10 +82,3 @@
 - **網站 UI 工作額外先讀** `.agents/skills/wuwaos-visual-interaction/SKILL.md`、`references/site-patterns.md` 與 `references/design-review.md`，在設計與互動之間作完整取捨。必要時參考其署名的 UI/UX Pro Max 規則。
 - 遇到使用者反映「卡頓／不絲滑」時，先判斷是視覺轉場不自然，還是有實際效能問題。前者先改善動效設計；後者參考 `.agents/skills/performance/SKILL.md`，並以實際瀏覽器證據診斷，不可憑感覺宣稱性能提升。
 - 當次任務未明確要求安裝新套件時，優先使用既有 Vue／CSS／SVG；`motion-v`、其他重型框架或套件只能在具體需求成立後再考慮。
-
-## 實作範圍、Git 與驗證
-
-- 保留現有 VitePress／Vue／SVG 技術及文件、導覽與原始碼連結；除非另外指定，不要為設計而遷移框架、重寫後端或修改 `kernel/`、`arch/`、`drivers/`、`user/`。
-- 先處理當次指定的頁面，避免擅自擴大至其他章節；不需要檢查一大堆無關模式。介面仍需保持基本響應式、正常互動及可閱讀。
-- 視覺修改後執行現有文件建置（`npm run docs:build`，環境需要時先 `npm ci`）。有瀏覽器時確認實際字體大小、圖解、溢出及操作；未執行的檢查標為 `NOT_RUN`，不可宣稱通過。
-- **只在 `main` 工作**。禁止擅自建立 Branch、Pull Request、Worktree 或 Force Push；不得覆蓋未提交修改。是否 commit、push 或部署依當次任務要求執行。

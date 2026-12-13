@@ -86,7 +86,7 @@ flowchart LR
 | arch/riscv/swtch.S | context_switch：sd／ld 保存與恢復 ra、sp、s0～s11，ret 至新上下文 |
 | kernel/mm/vm.c / vm.h | 各行程頁表、使用者映像、記憶體權限、安全複製、swap eviction 與共用 kernel guard mapping |
 | kernel/fs/path.c / path.h、include/path_limits.h | 相對路徑合併與已驗證目錄的正規化；路徑長度上限 |
-| kernel/proc/process.c / process.h | PCB（行程控制區塊）、生命週期、RR 派發／搶占、事件等待、cancel-defer、stack guard、查詢與終止 |
+| kernel/proc/process.c / process.h | PCB（行程控制區塊）、生命週期、RR 派發／搶占、事件等待、stack guard、查詢與終止 |
 | kernel/proc/gate.c / gate.h | 可重入 owner Gate、競爭等待、喚醒與 gate-depth accounting |
 | kernel/proc/event.c / event.h | generation／sequence 事件來源、等待者完成、timeout 與取消 |
 | arch/riscv/clock.h | 共用 rdtime、QEMU 10 MHz 時基與毫秒換算 |
@@ -95,7 +95,7 @@ flowchart LR
 | kernel/proc/workstate.c / workstate.h | 派發時間累計、系統 busy 總計、安全唯讀監測快照 |
 | include/workstate_info.h | 固定容量、版本化的行程 CPU／記憶體快照 ABI |
 | user/apps/workstate/workstate.c / workstate.h、user/apps/workstate/main.c | 獨立 workstate image、區間比率、定時休眠與 q 退出 |
-| kernel/proc/thread.c / thread.h | 獨立 TCB 表、TID、目前執行者、每 Thread 核心堆疊／guard 與安全配置回收 |
+| kernel/proc/thread.c / thread.h | 獨立 TCB 表、TID、各 hart 目前執行者、延後取消計數、使用者堆疊槽位、每 Thread 核心堆疊／guard 與安全配置回收 |
 | kernel/proc/scheduler.c / scheduler.h | 單向鏈結 FIFO 就緒佇列、入列／取隊首／移除與順序查閱 |
 | kernel/ipc/sync.c / sync.h、include/sync_ops.h | 自製 mutex／semaphore、等待佇列與行程離開清理；詳見 Spec 22 |
 | kernel/exec/elf.c / elf.h | 驗證並載入受限 RV64 ELF 段，準備私有 VM；見 Spec 26 |
@@ -103,7 +103,8 @@ flowchart LR
 | kernel/io/io.c / io.h | FD/OFD、canonical line assembly、WUFS file descriptor、pipe ring、pending I/O 與 TTY FD 路由 |
 | kernel/io/tty.c / tty.h | generation-checked TTY endpoint handles；各 endpoint 獨立 input/output queues、raw owner、CR/LF 狀態、active/session refs 與輸出 consumer；UART 是固定 endpoint，不含繪圖狀態 |
 | kernel/proc/terminal_service.h / event_hooks.h | UI 呼叫的核心 GUI shell service、boot 註冊給 process loop 的 poll/active callbacks |
-| drivers/virtio/block.c / block.h | FDT 裝置探索、每裝置單一非同步 request、bounce buffer、completion poll、reset/offline |
+| drivers/virtio/mmio.c / mmio.h | 從已驗證的裝置樹查找 MMIO 位址、檢查裝置類型與暫存器範圍、寫入佇列位址 |
+| drivers/virtio/block.c / block.h | 辨識 WUFS 與 swap 磁碟、每裝置單一非同步 request、bounce buffer、completion poll、reset/offline |
 | drivers/virtio/gpu.c / gpu.h | FDT VirtIO GPU 探測、非阻塞 control queue、shadow／DMA backing、dirty rectangle 與 bounded reset/recovery |
 | drivers/virtio/input.c / input.h | 依 FDT 探測 VirtIO tablet/keyboard、event queue、SYN_REPORT pointer 與按鍵事件 |
 | ui/desktop/desktop.c / desktop.h | 固定四個 Terminal window slots、z-order/focus、drag/resize、mouse cursor 與 dirty composition |
@@ -177,7 +178,7 @@ ANSI 終端控制碼 ESC[2J 清除韌體輸出，ESC[H 將游標移回起點。�
 
 ### VirtIO GPU 桌面：drivers/virtio、ui/ 與 kernel/io/tty
 
-`drivers/virtio/gpu.c` 與 `drivers/virtio/input.c` 解析 FDT 的 `virtio,mmio` 節點，再讀取裝置 magic、版本 2 與 Device ID（GPU 16、input 18）；MMIO 位址從節點 `reg` 取得，不依賴固定 slot。`vm_map_mmio` 將裝置暫存器頁以 supervisor-only（僅監督模式）映射到核心頁表。VirtIO GPU 使用 split virtqueue（分離式佇列）control queue 0，控制命令以 request descriptor 接 response descriptor；啟動期間的資源建立使用有界同步完成等待，runtime present 則由 `gpu_poll` 推進狀態，不在 UI callback 忙等。queue 至少需要兩個 descriptor。
+`kernel_main` 呼叫 `fdt_open` 一次，讓中斷控制器、VirtIO 驅動與其他 hart 的啟動流程共用同一份裝置樹索引。GPU 和輸入驅動透過 `virtio_next_mmio` 走訪 `virtio,mmio` 節點，從 `reg` 取得位址與範圍，再檢查 magic、版本 2 與 Device ID（GPU 16、input 18）。`vm_map_mmio` 將裝置暫存器頁以 supervisor-only（僅監督模式）映射到核心頁表。VirtIO GPU 使用 split virtqueue（分離式佇列）control queue 0，控制命令以 request descriptor 接 response descriptor；啟動期間的資源建立使用有界同步完成等待，runtime present 則由 `gpu_poll` 推進狀態，不在 UI callback 忙等。queue 至少需要兩個 descriptor。
 
 GPU 以 B8G8R8X8_UNORM 建立 1280×720 2D resource。`page_alloc_contiguous` 分別為 CPU shadow surface 與裝置 DMA backing 配置各 900 個連續頁（每份 3,686,400 bytes）；兩份核心記憶體都不參與使用者 VM 置換。啟動資源命令完成後，runtime 狀態為 IDLE → TRANSFER → FLUSH → IDLE。只有 IDLE 時才把 dirty rectangle 從 shadow 複製到 backing 並提交；in-flight backing 不被改寫，後續區域合併等待下一個命令。完成 flush 才結束該區 ownership。此為單一 GPU request，並非平行命令佇列；2026-11-08 的非同步路徑尚未 runtime 驗證（NOT_RUN）。
 
@@ -314,12 +315,14 @@ user/apps/workstate/workstate.c 以 PID 配對兩次快照、計算 ticks 差與
 
 process_table 先格式化各列，依最大資料長度調整欄寬，再輸出 ASCII 表頭、邊框與資料；數值右對齊、名稱及狀態左對齊，逐行清除剩餘字元。預設寬 77 欄，欄位增長不截斷；較窄視窗或很長數值可能需要加寬終端。RSS(K)／SWAP(K) 的單位是 KiB。
 
-### scheduler.c / scheduler.h：保存 Ready 行程的 FIFO
+### scheduler.c / scheduler.h：就緒執行緒的 FIFO 佇列
 
-`ReadyQueue` 保存 `Process *head`、`Process *tail` 與 count。節點鏈結直接放在 PCB，無需 malloc 或額外複製行程資料。
-`scheduler_enqueue` 先檢查 ready_queued 防止重複入列，再接到 tail；`scheduler_next` 取出 head、清除該 PCB 的鏈結與入列標記，取走最後一個節點時也清空 tail。兩者 O(1)。
-`scheduler_remove` 尋找指定 PCB 的前一個節點，再重接鏈結；同時處理隊首、中間、隊尾與唯一節點，耗時 O(P)。kill Ready 行程與管線建立失敗回收時，透過 transition 移除節點，避免欄位重用後仍被舊鏈結排程。
-排程順序依實際入列時間，同一輪 wakeup／I/O 完成按 TCB 掃描順序入列，不按 PID／TID 排序。佇列仍採 FIFO，政策為 50 ms RR；核心全域中斷關閉，因此無核心資料修改到一半被搶占，尚無多核心鎖。長核心操作可延後到期中斷，不是精確 CPU 時間統計。
+`ReadyQueue` 用 `Thread *head`、`Thread *tail` 和 `count` 記錄隊首、隊尾和長度。每個 TCB 都有自己的 `ready_next` 和 `ready_queued`，所以同一行程的兩條執行緒能分開排隊。
+
+`process.c` 的 `thread_transition` 負責狀態轉換。`scheduler_enqueue` 會略過已入列的執行緒，將其餘就緒執行緒接到隊尾。`scheduler_next` 取隊首，和指定移除的 `scheduler_remove` 共用 `unlink_ready`，同步更新鏈結、隊尾、入列旗標與長度。入列和取隊首都是 O(1)。指定移除需要找出前一個節點，最壞耗時 O(T)，T 為就緒執行緒數。
+
+各 hart 共用一條就緒佇列。執行期間操作佇列時會持有核心全域鎖（Big Kernel Lock）並關閉本地監督模式中斷。每個 hart 各自保存目前的執行緒、排程器堆疊與上下文。RR 時間片為 50 ms，核心態搶占會等到安全檢查點。`ps` 會列出佇列、核心鎖競爭次數與累積等待時間。
+
 參考筆記：`notes/ch5 CPU schedueling.md`「Round-Robin 理論觀念」與非搶占式核心。counter 仍主動 yield，其交替本身不是計時器證據；Spec 15 以既有無 yield 指令迴圈驗證真正搶占。ps 顯示時間片／中斷數，pcb 顯示派發／搶占數。
 
 ## 8. io.c / io.h：行輸入與真實管道
@@ -349,7 +352,7 @@ TTY read 在 caller stack 上以 event snapshot→讀取 readiness→必要時 w
 
 這兩層的關係是：檔案系統把路徑和檔案位移轉成磁碟區塊編號；block driver（區塊裝置驅動）負責把指定 512-byte sector 讀入記憶體或寫回 QEMU 磁碟。檔案內容、inode、目錄等格式由 WUFS 管理，VirtIO driver 不理解檔名。
 
-kernel_main 從 OpenSBI 傳入 a1 的 FDT（硬體裝置樹），block_init_from_fdt 搜尋 `virtio,mmio` 節點與 reg（裝置暫存器位址），再檢查 magic、Version 2 與 Device ID 2（block）。virtio-mmio 有多個空插槽，所以逐一略過未接裝置與非 block 裝置，不假設磁碟固定在某個位址。`vm_map_mmio` 將找到的那一頁加入核心監督模式映射。
+OpenSBI 透過 a1 傳入 FDT 位址。`block_init_from_fdt` 透過 `virtio_next_mmio` 尋找版本 2、Device ID 2 的區塊裝置，並確認容量暫存器位於節點宣告的範圍內。virtio-mmio 有多個空插槽，所以逐一略過未接裝置與非 block 裝置，不假設磁碟固定在某個位址。`vm_map_mmio` 將找到的那一頁加入核心監督模式映射。
 
 現行驅動最多初始化兩顆 block 裝置，每個 `BlockDevice` 各自保存 descriptor／available／used 佇列與完成計數；`init_device`、transfer 與 flush 都明確使用裝置物件，不再切換 active-device selector。讀取 LBA 0 的 WUFS0001、WUFS0002／WUSWAP01 標記區分檔案系統與交換區，交換磁碟先接或後接皆可。每顆找到的 MMIO 頁都加入核心映射；block_read/write/flush 只走 WUFS 裝置，block_swap_read/write 只走交換裝置。
 

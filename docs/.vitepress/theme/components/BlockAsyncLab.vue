@@ -1,5 +1,6 @@
 <script setup>
-import { computed, onBeforeUnmount, ref } from 'vue'
+import { computed, ref } from 'vue'
+import { usePlayback } from '../composables/usePlayback'
 import StepTimeline from './StepTimeline.vue'
 
 // Each entry is a teaching frame, not a captured execution trace.
@@ -47,10 +48,9 @@ const scenarios = [
   ] },
 ]
 const scenarioId = ref('read')
-const frameIndex = ref(0)
-const playing = ref(false)
-let timer = null
 const scenario = computed(() => scenarios.find((item) => item.id === scenarioId.value) ?? scenarios[0])
+const { index: frameIndex, playing, previous, next, reset, togglePlay, seek } =
+  usePlayback(computed(() => scenario.value.frames.length), 1800)
 const frame = computed(() => scenario.value.frames[frameIndex.value])
 // Explicit teaching fields: each fixed frame declares its own state instead of parsing narration.
 const fieldRows = {
@@ -152,25 +152,18 @@ const eventText = computed(() => ({
 const resultText = computed(() => ({ pending: '等待中', 'completion result': '完成結果', unknown: '未知', 'no return': '不返回' }[meta.value.result] ?? meta.value.result))
 const ownerText = computed(() => ({ none: '無', 'caller tid': 'caller thread ID', 'A tid': 'A thread ID' }[meta.value.owner] ?? meta.value.owner))
 const sourceHref = computed(() => {
-  if (['thread_wait_event', 'process_kill', 'thread_cancel_defer_enter', 'thread_kernel_call_return'].includes(meta.value.source)) return 'https://github.com/johnson931128/WUWAOS/blob/main/kernel/proc/process.c'
+  if (meta.value.source === 'thread_cancel_defer_enter') return 'https://github.com/johnson931128/WUWAOS/blob/main/kernel/proc/thread.c'
+  if (['thread_wait_event', 'process_kill', 'thread_kernel_call_return'].includes(meta.value.source)) return 'https://github.com/johnson931128/WUWAOS/blob/main/kernel/proc/process.c'
   if (meta.value.source === 'event_source_notify') return 'https://github.com/johnson931128/WUWAOS/blob/main/kernel/proc/event.c'
   if (meta.value.source === 'kernel_gate_enter' || meta.value.source === 'kernel_gate_leave') return 'https://github.com/johnson931128/WUWAOS/blob/main/kernel/proc/gate.c'
   return 'https://github.com/johnson931128/WUWAOS/blob/main/drivers/virtio/block.c'
 })
 const isFirst = computed(() => frameIndex.value === 0)
 const isLast = computed(() => frameIndex.value === scenario.value.frames.length - 1)
-function stop() { if (timer !== null) clearInterval(timer); timer = null; playing.value = false }
-function selectScenario(event) { stop(); scenarioId.value = event.target.value; frameIndex.value = 0 }
-function next() { stop(); if (isLast.value) return; frameIndex.value += 1 }
-function previous() { stop(); if (!isFirst.value) frameIndex.value -= 1 }
-function reset() { stop(); frameIndex.value = 0 }
-function togglePlay() {
-  if (playing.value) { stop(); return }
-  if (isLast.value) frameIndex.value = 0
-  playing.value = true
-  timer = setInterval(() => { if (isLast.value) { stop(); return } frameIndex.value += 1; if (isLast.value) stop() }, 1800)
+function selectScenario(event) {
+  reset()
+  scenarioId.value = event.target.value
 }
-onBeforeUnmount(stop)
 </script>
 
 <template>
@@ -246,7 +239,7 @@ onBeforeUnmount(stop)
       </aside>
     </div>
     <section class="explanation"><h3>{{ frame.title }}</h3><div class="explanation-grid"><div><h4>目前操作</h4><p>{{ frame.narration }}</p></div><div><h4>為什麼會發生</h4><p>{{ whyText }}</p></div><div><h4>狀態變化</h4><p>{{ changesText }}</p></div></div><p><strong>結果：</strong><code>{{ resultText }}</code> · <strong>資料路徑：</strong>{{ copyDirection }}</p><p class="source-links"><strong>原始碼：</strong><a :href="sourceHref" target="_blank" rel="noreferrer">{{ meta.source }}</a></p></section>
-    <StepTimeline :frames="scenario.frames" :current="frameIndex" label="執行時間線" @seek="(i) => { stop(); frameIndex = i }" />
+    <StepTimeline :frames="scenario.frames" :current="frameIndex" label="執行時間線" @seek="seek" />
     <p class="model-note">方向鍵以外可用時間線按鈕跳轉；播放僅推進固定教學步驟，不表示真實時間比例。</p>
   </section>
 </template>

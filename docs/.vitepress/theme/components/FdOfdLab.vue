@@ -1,5 +1,6 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, ref, watch } from 'vue'
+import { computed, ref } from 'vue'
+import { usePlayback } from '../composables/usePlayback'
 import StepTimeline from './StepTimeline.vue'
 
 type Descriptor = { fd: number; target: string; label?: string }
@@ -48,10 +49,9 @@ const scenarios: Scenario[] = [
   { id: 'gui', label: 'UART 與 GUI Terminal', frames: guiFrames },
 ]
 const selectedId = ref(scenarios[0].id)
-const index = ref(0)
-const playing = ref(false)
-let timer: ReturnType<typeof setInterval> | undefined
 const selected = computed(() => scenarios.find((scenario) => scenario.id === selectedId.value) ?? scenarios[0])
+const { index, playing, previous, next, reset, togglePlay, seek } =
+  usePlayback(computed(() => selected.value.frames.length), 1400)
 const frame = computed(() => selected.value.frames[index.value])
 const graph = computed(() => {
   const baseEdges = frame.value.processes.flatMap((process) => process.descriptors.map((descriptor) => ({
@@ -81,34 +81,10 @@ const scenarioWhy = computed(() => selectedId.value === 'shared'
 const isFirst = computed(() => index.value === 0)
 const isLast = computed(() => index.value === selected.value.frames.length - 1)
 
-function stop() {
-  playing.value = false
-  if (timer !== undefined) clearInterval(timer)
-  timer = undefined
-}
-function goTo(nextIndex: number) {
-  index.value = Math.max(0, Math.min(selected.value.frames.length - 1, nextIndex))
-  if (isLast.value) stop()
-}
-function previous() { stop(); goTo(index.value - 1) }
-function next() { stop(); goTo(index.value + 1) }
-function reset() { stop(); index.value = 0 }
 function chooseScenario(id: string) {
-  stop()
+  reset()
   selectedId.value = id
-  index.value = 0
 }
-function togglePlayback() {
-  if (playing.value) { stop(); return }
-  if (isLast.value) index.value = 0
-  playing.value = true
-  timer = setInterval(() => {
-    if (index.value >= selected.value.frames.length - 1) stop()
-    else goTo(index.value + 1)
-  }, 1400)
-}
-watch(selectedId, stop)
-onBeforeUnmount(stop)
 </script>
 
 <template>
@@ -128,7 +104,7 @@ onBeforeUnmount(stop)
 
     <div class="controls" role="group" aria-label="互動播放控制">
       <button type="button" :disabled="isFirst" aria-label="上一步" @click="previous">← 上一步</button>
-      <button type="button" :aria-label="playing ? '暫停播放' : '播放步驟'" @click="togglePlayback">{{ playing ? 'Ⅱ 暫停' : '▶ 播放' }}</button>
+      <button type="button" :aria-label="playing ? '暫停播放' : '播放步驟'" @click="togglePlay">{{ playing ? 'Ⅱ 暫停' : '▶ 播放' }}</button>
       <button type="button" :disabled="isLast" aria-label="下一步" @click="next">下一步 →</button>
       <button type="button" @click="reset">重設</button>
     </div>
@@ -193,7 +169,7 @@ onBeforeUnmount(stop)
     </div>
 
     <p class="sr-status" aria-live="polite">{{ selected.label }}，{{ index + 1 }}／{{ selected.frames.length }}：{{ frame.title }}。{{ playing ? '正在播放' : '播放已停止' }}</p>
-    <StepTimeline :frames="selected.frames" :current="index" label="檔案描述流程時間線" @seek="(i) => { stop(); goTo(i) }" />
+    <StepTimeline :frames="selected.frames" :current="index" label="檔案描述流程時間線" @seek="seek" />
   </section>
 </template>
 

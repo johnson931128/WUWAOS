@@ -3,6 +3,7 @@ import { computed, onBeforeUnmount, ref, watch, type ComputedRef, type Ref } fro
 export interface Playback {
   index: Ref<number>
   playing: Ref<boolean>
+  seek: (step: number) => void
   previous: () => void
   next: () => void
   reset: () => void
@@ -29,14 +30,17 @@ export function usePlayback(count: ComputedRef<number>, delay = 1400): Playback 
     index.value = 0
   }
 
-  function previous() {
+  function seek(step: number) {
     stop()
-    if (index.value > 0) index.value -= 1
+    index.value = Math.max(0, Math.min(total.value - 1, step))
+  }
+
+  function previous() {
+    seek(index.value - 1)
   }
 
   function next() {
-    stop()
-    if (index.value < total.value - 1) index.value += 1
+    seek(index.value + 1)
   }
 
   function togglePlay() {
@@ -61,5 +65,5 @@ export function usePlayback(count: ComputedRef<number>, delay = 1400): Playback 
   watch(total, reset)
   onBeforeUnmount(stop)
 
-  return { index, playing, previous, next, reset, togglePlay, stop }
+  return { index, playing, seek, previous, next, reset, togglePlay, stop }
 }
