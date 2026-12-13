@@ -7,7 +7,7 @@
 #include "user/shell/shell_exec.h"
 #include <limits.h>
 
-static int equal(const char *first, const char *second) {
+int shell_word_equal(const char *first, const char *second) {
     while (*first && *first == *second) {
         ++first;
         ++second;
@@ -121,9 +121,9 @@ static void fork_shell(void) {
 }
 
 static void run_program(const char *name) {
-    const long program = equal(name, "worker") ? PROGRAM_WORKER :
-                         equal(name, "quick") ? PROGRAM_QUICK :
-                         equal(name, "counter") ? PROGRAM_COUNTER : -1;
+    const long program = shell_word_equal(name, "worker") ? PROGRAM_WORKER :
+                         shell_word_equal(name, "quick") ? PROGRAM_QUICK :
+                         shell_word_equal(name, "counter") ? PROGRAM_COUNTER : -1;
     const int external = program < 0;
     const long child = fork();
     if (child == 0) {
@@ -168,14 +168,14 @@ static volatile unsigned char *memory;
 static long memory_pages;
 
 static int nonnegative(const char *text, long *value) {
-    if (equal(text, "0")) { *value = 0; return 1; }
+    if (shell_word_equal(text, "0")) { *value = 0; return 1; }
     return positive_number(text, value);
 }
 
 /* Interactive memory tool: allocation, filling and inspection, without assertions. */
 static void memory_command(int count, char *words[4]) {
     long page, value;
-    if (count == 2 && equal(words[1], "free")) {
+    if (count == 2 && shell_word_equal(words[1], "free")) {
         if (memory_pages == 0) { user_puts("No memory allocation.\n"); return; }
         const long result = sbrk(-memory_pages * (long)VM_PAGE_BYTES);
         if (result < 0) { result_line("sbrk error: ", result); return; }
@@ -184,7 +184,7 @@ static void memory_command(int count, char *words[4]) {
         user_puts("Heap allocation released.\n");
         return;
     }
-    if (count == 3 && equal(words[1], "alloc") && positive_number(words[2], &page)) {
+    if (count == 3 && shell_word_equal(words[1], "alloc") && positive_number(words[2], &page)) {
         if (memory_pages != 0) { user_puts("Use mem free before allocating again.\n"); return; }
         if ((unsigned long)page > USER_HEAP_PAGES) { user_puts("Maximum: 256 pages.\n"); return; }
         const long address = sbrk(page * (long)VM_PAGE_BYTES);
@@ -196,12 +196,12 @@ static void memory_command(int count, char *words[4]) {
     }
     if (count >= 3 && nonnegative(words[2], &page) && page < memory_pages) {
         volatile unsigned char *bytes = memory + (unsigned long)page * VM_PAGE_BYTES;
-        if (count == 4 && equal(words[1], "write") && nonnegative(words[3], &value) && value <= 255) {
+        if (count == 4 && shell_word_equal(words[1], "write") && nonnegative(words[3], &value) && value <= 255) {
             for (unsigned long i = 0; i < VM_PAGE_BYTES; ++i) bytes[i] = (unsigned char)value;
             user_puts("Page "); user_number(page); result_line(" filled with byte ", value);
             return;
         }
-        if (count == 3 && equal(words[1], "read")) {
+        if (count == 3 && shell_word_equal(words[1], "read")) {
             user_puts("Page "); user_number(page);
             user_puts(" bytes[0,2048,4095] = ");
             user_number(bytes[0]); user_puts(" ");
@@ -222,7 +222,7 @@ static void show_cwd(void) {
 
 static void change_directory(const char *path) {
     char expanded[128];
-    int print = equal(path, "-");
+    int print = shell_word_equal(path, "-");
     if (path[0] == '~' && (path[1] == 0 || path[1] == '/')) {
         const char *home = "/home/user";
         unsigned long n = 0;
@@ -242,15 +242,15 @@ static void change_directory(const char *path) {
 
 static void sync_command(int count, char *words[4]) {
     long argument = 0, result;
-    if (count == 3 && equal(words[1], "mutex") && equal(words[2], "create")) result = mutex_create();
+    if (count == 3 && shell_word_equal(words[1], "mutex") && shell_word_equal(words[2], "create")) result = mutex_create();
     else if (count == 4 && nonnegative(words[3], &argument)) {
-        if (equal(words[1], "mutex") && equal(words[2], "lock")) result = mutex_lock(argument);
-        else if (equal(words[1], "mutex") && equal(words[2], "unlock")) result = mutex_unlock(argument);
-        else if (equal(words[1], "sem") && equal(words[2], "create")) result = semaphore_create(argument);
-        else if (equal(words[1], "sem") && equal(words[2], "wait")) result = semaphore_wait(argument);
-        else if (equal(words[1], "sem") && equal(words[2], "post")) result = semaphore_post(argument);
+        if (shell_word_equal(words[1], "mutex") && shell_word_equal(words[2], "lock")) result = mutex_lock(argument);
+        else if (shell_word_equal(words[1], "mutex") && shell_word_equal(words[2], "unlock")) result = mutex_unlock(argument);
+        else if (shell_word_equal(words[1], "sem") && shell_word_equal(words[2], "create")) result = semaphore_create(argument);
+        else if (shell_word_equal(words[1], "sem") && shell_word_equal(words[2], "wait")) result = semaphore_wait(argument);
+        else if (shell_word_equal(words[1], "sem") && shell_word_equal(words[2], "post")) result = semaphore_post(argument);
         else { user_puts("Invalid sync command.\n"); return; }
-    } else if (count == 3 && equal(words[1], "destroy") && positive_number(words[2], &argument)) {
+    } else if (count == 3 && shell_word_equal(words[1], "destroy") && positive_number(words[2], &argument)) {
         result = sync_destroy(argument);
     } else { user_puts("Usage: sync mutex create|lock <id>|unlock <id>; sync sem create <n>|wait <id>|post <id>; sync destroy <id>\n"); return; }
     result_line("sync result=", result);
@@ -263,9 +263,9 @@ static void sync_background(int count, char *words[4]) {
         user_puts("Usage: syncbg sem wait|post <id>; syncbg mutex hold <id>\n");
         return;
     }
-    int hold = equal(words[1], "mutex") && equal(words[2], "hold");
-    int sem_wait = equal(words[1], "sem") && equal(words[2], "wait");
-    int sem_post = equal(words[1], "sem") && equal(words[2], "post");
+    int hold = shell_word_equal(words[1], "mutex") && shell_word_equal(words[2], "hold");
+    int sem_wait = shell_word_equal(words[1], "sem") && shell_word_equal(words[2], "wait");
+    int sem_post = shell_word_equal(words[1], "sem") && shell_word_equal(words[2], "post");
     if (!hold && !sem_wait && !sem_post) { user_puts("Invalid syncbg command.\n"); return; }
     long child = fork();
     if (child == 0) {
@@ -343,16 +343,16 @@ static void help(void) {
 }
 
 static void filesystem_command(const char *command, const char *path, const char *text) {
-    if (equal(command, "ls")) {
+    if (shell_word_equal(command, "ls")) {
         char output[512];
         const long length = fs_list(path, output, sizeof(output));
         if (length < 0) result_line("ls error: ", length);
         else if (user_write_all(1, output, (unsigned long)length) < 0) exit(91);
-    } else if (equal(command, "mkdir")) {
+    } else if (shell_word_equal(command, "mkdir")) {
         result_line("mkdir result=", fs_mkdir(path));
-    } else if (equal(command, "touch")) {
+    } else if (shell_word_equal(command, "touch")) {
         result_line("touch result=", fs_touch(path));
-    } else if (equal(command, "rm")) {
+    } else if (shell_word_equal(command, "rm")) {
         long result = fs_remove(path);
         if (result == -21) {
             char reply[8];
@@ -368,7 +368,7 @@ static void filesystem_command(const char *command, const char *path, const char
             }
         }
         result_line("rm result=", result);
-    } else if (equal(command, "cat")) {
+    } else if (shell_word_equal(command, "cat")) {
         char output[2048];
         const long length = fs_readfile(path, output, sizeof(output));
         if (length < 0) result_line("cat error: ", length);
@@ -377,7 +377,7 @@ static void filesystem_command(const char *command, const char *path, const char
             if (length > 0 && output[length - 1] != '\n') user_puts("\n");
             if (length == (long)sizeof(output)) user_puts("[cat: display limit reached]\n");
         }
-    } else if (equal(command, "write")) {
+    } else if (shell_word_equal(command, "write")) {
         unsigned long length = 0;
         while (text[length]) ++length;
         result_line("write bytes=", fs_writefile(path, text, length));
@@ -388,54 +388,54 @@ static int command(int count, char *words[4]) {
     if (count == 0) {
         return 1;
     }
-    if (equal(words[0], "syncbg")) {
+    if (shell_word_equal(words[0], "syncbg")) {
         sync_background(count, words);
         return 1;
     }
-    if (equal(words[0], "sync")) {
+    if (shell_word_equal(words[0], "sync")) {
         sync_command(count, words);
         return 1;
     }
-    if (equal(words[0], "mem")) {
+    if (shell_word_equal(words[0], "mem")) {
         memory_command(count, words);
         return 1;
     }
-    if (equal(words[0], "vmstat")) {
+    if (shell_word_equal(words[0], "vmstat")) {
         long limit;
         if (count == 1) vmstat(0);
-        else if (count == 3 && equal(words[1], "limit") && positive_number(words[2], &limit)) {
+        else if (count == 3 && shell_word_equal(words[1], "limit") && positive_number(words[2], &limit)) {
             const long result = vmstat(limit);
             if (result < 0) result_line("vmstat error: ", result);
         } else user_puts("Usage: vmstat [limit <frames>]\n");
         return 1;
     }
-    if (count == 3 && equal(words[0], "writer") && equal(words[1], "|") &&
-        equal(words[2], "reader")) {
+    if (count == 3 && shell_word_equal(words[0], "writer") && shell_word_equal(words[1], "|") &&
+        shell_word_equal(words[2], "reader")) {
         run_pipeline();
         return 1;
     }
     if (count == 1) {
-        if (equal(words[0], "help")) {
+        if (shell_word_equal(words[0], "help")) {
             help();
-        } else if (equal(words[0], "ps")) {
+        } else if (shell_word_equal(words[0], "ps")) {
             ps();
-        } else if (equal(words[0], "pwd")) {
+        } else if (shell_word_equal(words[0], "pwd")) {
             show_cwd();
-        } else if (equal(words[0], "cd")) {
+        } else if (shell_word_equal(words[0], "cd")) {
             change_directory("~");
-        } else if (equal(words[0], "ls")) {
+        } else if (shell_word_equal(words[0], "ls")) {
             filesystem_command("ls", ".", "");
-        } else if (equal(words[0], "cls")) {
+        } else if (shell_word_equal(words[0], "cls")) {
             user_puts("\033[2J\033[3J\033[H");
-        } else if (equal(words[0], "workstate")) {
+        } else if (shell_word_equal(words[0], "workstate")) {
             run_workstate();
-        } else if (equal(words[0], "fork")) {
+        } else if (shell_word_equal(words[0], "fork")) {
             fork_shell();
-        } else if (equal(words[0], "wait")) {
+        } else if (shell_word_equal(words[0], "wait")) {
             wait_child(WAIT_ANY_CHILD);
-        } else if (equal(words[0], "yield")) {
+        } else if (shell_word_equal(words[0], "yield")) {
             yield();
-        } else if (equal(words[0], "exit")) {
+        } else if (shell_word_equal(words[0], "exit")) {
             return 0;
         } else {
             user_puts("Unknown command. Type help.\n");
@@ -443,71 +443,71 @@ static int command(int count, char *words[4]) {
         return 1;
     }
     if (count == 2) {
-        if (equal(words[0], "demo") && equal(words[1], "sync")) {
+        if (shell_word_equal(words[0], "demo") && shell_word_equal(words[1], "sync")) {
             sync_demo();
             return 1;
         }
-        if (equal(words[0], "cd")) {
+        if (shell_word_equal(words[0], "cd")) {
             change_directory(words[1]);
             return 1;
         }
-        if (equal(words[0], "fan")) {
+        if (shell_word_equal(words[0], "fan")) {
             run_fan(words[1]);
             return 1;
         }
-        if (equal(words[0], "run")) {
+        if (shell_word_equal(words[0], "run")) {
             run_program(words[1]);
             return 1;
         }
-        if (equal(words[0], "spawn")) {
-            const long program = equal(words[1], "worker") ? PROGRAM_WORKER :
-                                 equal(words[1], "quick") ? PROGRAM_QUICK : -1;
+        if (shell_word_equal(words[0], "spawn")) {
+            const long program = shell_word_equal(words[1], "worker") ? PROGRAM_WORKER :
+                                 shell_word_equal(words[1], "quick") ? PROGRAM_QUICK : -1;
             result_line("spawn PID/result=", spawn(program));
             return 1;
         }
-        if (equal(words[0], "trace")) {
-            if (equal(words[1], "on") || equal(words[1], "off")) {
-                trace(equal(words[1], "on"));
+        if (shell_word_equal(words[0], "trace")) {
+            if (shell_word_equal(words[1], "on") || shell_word_equal(words[1], "off")) {
+                trace(shell_word_equal(words[1], "on"));
             } else {
                 user_puts("Usage: trace on|off\n");
             }
             return 1;
         }
-        if (equal(words[0], "ls") || equal(words[0], "mkdir") ||
-            equal(words[0], "touch") || equal(words[0], "cat") || equal(words[0], "rm")) {
+        if (shell_word_equal(words[0], "ls") || shell_word_equal(words[0], "mkdir") ||
+            shell_word_equal(words[0], "touch") || shell_word_equal(words[0], "cat") || shell_word_equal(words[0], "rm")) {
             filesystem_command(words[0], words[1], "");
             return 1;
         }
         long value;
         if (positive_number(words[1], &value)) {
-            if (equal(words[0], "pcb")) {
+            if (shell_word_equal(words[0], "pcb")) {
                 const long result = pcb(value);
                 if (result < 0) {
                     result_line("pcb error: ", result);
                 }
                 return 1;
             }
-            if (equal(words[0], "wakeup")) {
+            if (shell_word_equal(words[0], "wakeup")) {
                 result_line("woken=", wakeup(value));
                 return 1;
             }
-            if (equal(words[0], "wait")) {
+            if (shell_word_equal(words[0], "wait")) {
                 wait_child(value);
                 return 1;
             }
-            if (equal(words[0], "kill")) {
+            if (shell_word_equal(words[0], "kill")) {
                 result_line("kill result=", kill(value));
                 return 1;
             }
         }
     }
-    if (count == 3 && equal(words[0], "write")) {
+    if (count == 3 && shell_word_equal(words[0], "write")) {
         filesystem_command(words[0], words[1], words[2]);
         return 1;
     }
     if (count == 3) {
-        if (equal(words[0], "ln")) { result_line("ln=", fs_link(words[1], words[2])); return 1; }
-        if (!equal(words[0], "cp")) goto invalid_command;
+        if (shell_word_equal(words[0], "ln")) { result_line("ln=", fs_link(words[1], words[2])); return 1; }
+        if (!shell_word_equal(words[0], "cp")) goto invalid_command;
         result_line("cp bytes=", fs_copy(words[1], words[2]));
         return 1;
     }
@@ -519,7 +519,7 @@ invalid_command:
 long shell_main(void) {
     user_puts("WUWAOS user shell. Type help. State tracing is on.\n");
     for (;;) {
-        char line[128];
+        char line[SHELL_LINE_BYTES];
         char *words[4];
         /* Built-in worker yields once before sleeping; let it reach that point
            before drawing a fresh prompt. This is still cooperative scheduling. */

@@ -33,11 +33,16 @@ static int logo_pixel(unsigned int x, unsigned int y) {
     return (row >> (GLYPH_WIDTH - 1U - within_letter)) & 1U;
 }
 
+static int clip_rect(unsigned int x, unsigned int y, unsigned int *width, unsigned int *height) {
+    if (x >= GPU_WIDTH || y >= GPU_HEIGHT) return 0;
+    if (*width > GPU_WIDTH - x) *width = GPU_WIDTH - x;
+    if (*height > GPU_HEIGHT - y) *height = GPU_HEIGHT - y;
+    return 1;
+}
+
 void graphics_fill_rect(uint32_t *framebuffer, unsigned int x, unsigned int y,
                         unsigned int width, unsigned int height, uint32_t color) {
-    if (!framebuffer || x >= GPU_WIDTH || y >= GPU_HEIGHT) return;
-    if (x + width > GPU_WIDTH) width = GPU_WIDTH - x;
-    if (y + height > GPU_HEIGHT) height = GPU_HEIGHT - y;
+    if (!framebuffer || !clip_rect(x, y, &width, &height)) return;
     for (unsigned int row = 0; row < height; ++row) {
         uint32_t *pixel = framebuffer + (y + row) * GPU_WIDTH + x;
         for (unsigned int column = 0; column < width; ++column) pixel[column] = color;
@@ -46,9 +51,7 @@ void graphics_fill_rect(uint32_t *framebuffer, unsigned int x, unsigned int y,
 
 void graphics_paint_wallpaper(uint32_t *framebuffer, unsigned int x, unsigned int y,
                               unsigned int width, unsigned int height) {
-    if (!framebuffer || x >= GPU_WIDTH || y >= GPU_HEIGHT) return;
-    if (x + width > GPU_WIDTH) width = GPU_WIDTH - x;
-    if (y + height > GPU_HEIGHT) height = GPU_HEIGHT - y;
+    if (!framebuffer || !clip_rect(x, y, &width, &height)) return;
     for (unsigned int row = 0; row < height; ++row) {
         for (unsigned int column = 0; column < width; ++column) {
             const unsigned int px = x + column, py = y + row;

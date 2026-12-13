@@ -78,12 +78,13 @@ static int window_slot_valid(int slot) {
     return slot >= 0 && (unsigned int)slot < WINDOW_LIMIT && windows[slot].allocated;
 }
 
-static void make_window_top(unsigned int slot) {
+static int remove_window_order(unsigned int slot) {
     unsigned int at = 0;
     while (at < z_count && z_order[at] != slot) ++at;
-    if (at == z_count) return;
+    if (at == z_count) return 0;
     while (at + 1U < z_count) { z_order[at] = z_order[at + 1U]; ++at; }
-    z_order[z_count - 1U] = (uint8_t)slot;
+    --z_count;
+    return 1;
 }
 
 static void focus_window(int slot) {
@@ -93,7 +94,7 @@ static void focus_window(int slot) {
         focused_slot = slot;
         if (window_slot_valid(focused_slot)) mark_window_dirty(&windows[focused_slot]);
     }
-    if (slot >= 0) make_window_top((unsigned int)slot);
+    if (slot >= 0 && remove_window_order((unsigned int)slot)) z_order[z_count++] = (uint8_t)slot;
 }
 
 static void draw_window(uint32_t *framebuffer, unsigned int slot) {
@@ -213,14 +214,6 @@ static int top_window_at(uint32_t x, uint32_t y) {
         if (windows[slot].allocated && hit_window(x, y, &windows[slot])) return (int)slot;
     }
     return -1;
-}
-
-static void remove_window_order(unsigned int slot) {
-    unsigned int at = 0;
-    while (at < z_count && z_order[at] != slot) ++at;
-    if (at == z_count) return;
-    while (at + 1U < z_count) { z_order[at] = z_order[at + 1U]; ++at; }
-    --z_count;
 }
 
 static void close_window(unsigned int slot) {

@@ -3,7 +3,6 @@
 #include "user/lib/print.h"
 #include "syscall_numbers.h"
 
-#define LINE_BYTES 128
 #define STAGE_LIMIT 3
 #define ARG_LIMIT 8
 #define IO_BYTES 256
@@ -15,11 +14,6 @@ typedef struct {
     char *input, *output;
     int append;
 } Stage;
-
-static int same(const char *a, const char *b) {
-    while (*a && *a == *b) { ++a; ++b; }
-    return *a == *b;
-}
 
 static void stderr_text(const char *message) {
     unsigned long length = 0;
@@ -39,9 +33,9 @@ static void error_number(const char *message, long value) {
     write(2, "\n", 1);
 }
 
-static int parse(char *line, Stage stages[STAGE_LIMIT], char storage[LINE_BYTES],
+static int parse(char *line, Stage stages[STAGE_LIMIT], char storage[SHELL_LINE_BYTES],
                  int *stage_count, int *has_operator) {
-    char source[LINE_BYTES];
+    char source[SHELL_LINE_BYTES];
     unsigned int n = 0, out = 0;
     while (line[n] && n + 1 < sizeof(source)) { source[n] = line[n]; ++n; }
     source[n] = 0;
@@ -66,7 +60,7 @@ static int parse(char *line, Stage stages[STAGE_LIMIT], char storage[LINE_BYTES]
             else pending = 2;
             ++i; continue;
         }
-        if (out >= LINE_BYTES - 1) return -1;
+        if (out >= SHELL_LINE_BYTES - 1) return -1;
         char *word = &storage[out];
         int quote = 0, copied = 0;
         while (i < n) {
@@ -79,7 +73,7 @@ static int parse(char *line, Stage stages[STAGE_LIMIT], char storage[LINE_BYTES]
             if (c == '\'' || c == '"') { quote = c; ++i; continue; }
             if (c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '|' || c == '<' || c == '>') break;
             storage[out++] = c; ++i; copied = 1;
-            if (out >= LINE_BYTES - 1) return -1;
+            if (out >= SHELL_LINE_BYTES - 1) return -1;
         }
         if (quote || !copied) return -1;
         storage[out++] = 0;
@@ -102,7 +96,7 @@ static int parse(char *line, Stage stages[STAGE_LIMIT], char storage[LINE_BYTES]
 }
 
 static int external_stage(const Stage *stage) {
-    const int skip_run = same(stage->argv[0], "run");
+    const int skip_run = shell_word_equal(stage->argv[0], "run");
     if (stage->argc <= skip_run) return 0;
     const char *name = stage->argv[skip_run];
     while (*name) if (*name++ == '/') return 1;
@@ -135,7 +129,7 @@ static void run_cat(const Stage *stage) {
 }
 
 static void child_run(const Stage *stage) {
-    if (same(stage->argv[0], "echo")) {
+    if (shell_word_equal(stage->argv[0], "echo")) {
         for (int i = 1; i < stage->argc; ++i) {
             if (i > 1 && user_write_all(1, " ", 1) < 0) exit(1);
             unsigned long n = 0;
@@ -145,8 +139,8 @@ static void child_run(const Stage *stage) {
         if (user_write_all(1, "\n", 1) < 0) exit(1);
         exit(0);
     }
-    if (same(stage->argv[0], "cat")) run_cat(stage);
-    if (same(stage->argv[0], "pwd") && stage->argc == 1) {
+    if (shell_word_equal(stage->argv[0], "cat")) run_cat(stage);
+    if (shell_word_equal(stage->argv[0], "pwd") && stage->argc == 1) {
         char cwd[128];
         const long result = getcwd(cwd, sizeof(cwd));
         if (result < 0) { error_number("pwd error ", result); exit(1); }
@@ -155,17 +149,17 @@ static void child_run(const Stage *stage) {
         if (user_write_all(1, cwd, length) < 0 || user_write_all(1, "\n", 1) < 0) exit(1);
         exit(0);
     }
-    if (same(stage->argv[0], "ls") && stage->argc <= 2) {
+    if (shell_word_equal(stage->argv[0], "ls") && stage->argc <= 2) {
         char listing[512];
         const long length = fs_list(stage->argc == 2 ? stage->argv[1] : ".", listing, sizeof(listing));
         if (length < 0) { error_number("ls error ", length); exit(1); }
         if (user_write_all(1, listing, (unsigned long)length) < 0) exit(1);
         exit(0);
     }
-    if (same(stage->argv[0], "writer") && stage->argc == 1) { exec(PROGRAM_WRITER); error_number("writer exec error ", ERR_INVALID); exit(127); }
-    if (same(stage->argv[0], "reader") && stage->argc == 1) { exec(PROGRAM_READER); error_number("reader exec error ", ERR_INVALID); exit(127); }
+    if (shell_word_equal(stage->argv[0], "writer") && stage->argc == 1) { exec(PROGRAM_WRITER); error_number("writer exec error ", ERR_INVALID); exit(127); }
+    if (shell_word_equal(stage->argv[0], "reader") && stage->argc == 1) { exec(PROGRAM_READER); error_number("reader exec error ", ERR_INVALID); exit(127); }
     if (external_stage(stage)) {
-        const int start = same(stage->argv[0], "run");
+        const int start = shell_word_equal(stage->argv[0], "run");
         const unsigned long argc = (unsigned long)(stage->argc - start);
         const long result = argc == 1 ? exec_path(stage->argv[start]) :
                             exec_argv(stage->argv[start], argc, (const char *const *)&stage->argv[start]);
@@ -235,7 +229,7 @@ static int run_stages(Stage stages[STAGE_LIMIT], int count) {
 int shell_exec_line(char *line) {
     Stage stages[STAGE_LIMIT];
     int count = 0, has_operator = 0;
-    char storage[LINE_BYTES];
+    char storage[SHELL_LINE_BYTES];
     if (parse(line, stages, storage, &count, &has_operator) < 0) {
         for (const char *p = line; *p; ++p) if (*p == '|' || *p == '<' || *p == '>') {
             user_write_all(2, "pipeline syntax error\n", 22);
@@ -243,8 +237,8 @@ int shell_exec_line(char *line) {
         }
         return 0;
     }
-    const int is_echo = same(stages[0].argv[0], "echo");
-    const int is_cat = same(stages[0].argv[0], "cat");
+    const int is_echo = shell_word_equal(stages[0].argv[0], "echo");
+    const int is_cat = shell_word_equal(stages[0].argv[0], "cat");
     if (!has_operator && !is_echo && !is_cat && !external_stage(&stages[0])) return 0;
     return run_stages(stages, count);
 }
