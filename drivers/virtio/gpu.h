@@ -1,12 +1,12 @@
 #ifndef WUWAOS_GPU_H
 #define WUWAOS_GPU_H
 
-#include <stdint.h>
+#include "arch/riscv/fdt.h"
 
 #define GPU_WIDTH 1280U
 #define GPU_HEIGHT 720U
 
-int gpu_probe(const void *fdt);
+int gpu_probe(const Fdt *tree);
 uintptr_t gpu_mmio_base(void);
 int gpu_init(void);
 uint32_t *gpu_framebuffer(void);

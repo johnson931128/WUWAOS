@@ -1,12 +1,12 @@
 #ifndef WUWAOS_BLOCK_H
 #define WUWAOS_BLOCK_H
 
-#include <stdint.h>
+#include "arch/riscv/fdt.h"
 
 /* Maximum wait for one submitted 512-byte request, not an entire file/page. */
 #define BLOCK_IO_TIMEOUT_MS 5000UL
 
-int block_init_from_fdt(const void *fdt);
+int block_init_from_fdt(const Fdt *tree);
 void block_register_irqs(void);
 void block_print_stats(void);
 /* Nonblocking completion harvest; safe from scheduler/UI polling context. */

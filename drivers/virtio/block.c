@@ -5,54 +5,14 @@
 #include "kernel/io/diagnostic.h"
 #include "syscall_numbers.h"
 #include "arch/riscv/clock.h"
+#include "drivers/virtio/mmio.h"
 #include "arch/riscv/irq.h"
 #include <stddef.h>
 
-#define FDT_MAGIC 0xd00dfeedU
-#define FDT_BEGIN_NODE 1U
-#define FDT_END_NODE 2U
-#define FDT_PROP 3U
-#define FDT_NOP 4U
-#define FDT_END 9U
-
-#define VIRTIO_MAGIC 0x000U
-#define VIRTIO_VERSION 0x004U
-#define VIRTIO_DEVICE_ID 0x008U
-#define VIRTIO_DEVICE_FEATURES 0x010U
-#define VIRTIO_DEVICE_FEATURES_SEL 0x014U
-#define VIRTIO_DRIVER_FEATURES 0x020U
-#define VIRTIO_DRIVER_FEATURES_SEL 0x024U
-#define VIRTIO_QUEUE_SEL 0x030U
-#define VIRTIO_QUEUE_NUM_MAX 0x034U
-#define VIRTIO_QUEUE_NUM 0x038U
-#define VIRTIO_QUEUE_READY 0x044U
-#define VIRTIO_QUEUE_NOTIFY 0x050U
-#define VIRTIO_INTERRUPT_STATUS 0x060U
-#define VIRTIO_INTERRUPT_ACK 0x064U
-#define VIRTIO_STATUS 0x070U
-#define VIRTIO_QUEUE_DESC_LOW 0x080U
-#define VIRTIO_QUEUE_DESC_HIGH 0x084U
-#define VIRTIO_QUEUE_AVAIL_LOW 0x090U
-#define VIRTIO_QUEUE_AVAIL_HIGH 0x094U
-#define VIRTIO_QUEUE_USED_LOW 0x0a0U
-#define VIRTIO_QUEUE_USED_HIGH 0x0a4U
-#define VIRTIO_CONFIG 0x100U
-
-#define DEVICE_ACKNOWLEDGE 1U
-#define DEVICE_DRIVER 2U
-#define DEVICE_DRIVER_OK 4U
-#define DEVICE_FEATURES_OK 8U
-#define FEATURE_VERSION_1 0U
 #define FEATURE_FLUSH 9U
 #define QUEUE_SIZE 8U
 #define BLOCK_RESET_TIMEOUT_MS 100UL
 
-typedef struct {
-    uint64_t address;
-    uint32_t length;
-    uint16_t flags;
-    uint16_t next;
-} VirtqDescriptor;
 
 typedef struct {
     uint16_t flags;
@@ -61,10 +21,6 @@ typedef struct {
     uint16_t used_event;
 } VirtqAvailable;
 
-typedef struct {
-    uint32_t id;
-    uint32_t length;
-} VirtqUsedElement;
 
 typedef struct {
     uint16_t flags;
@@ -125,136 +81,6 @@ static BlockDevice *filesystem, *swap_disk;
 static uintptr_t bases[2];
 static unsigned int device_count;
 
-static uint32_t load_be32(const uint8_t *bytes) {
-    return ((uint32_t)bytes[0] << 24) | ((uint32_t)bytes[1] << 16) |
-           ((uint32_t)bytes[2] << 8) | bytes[3];
-}
-
-typedef struct {
-    uint32_t address_cells;
-    uint32_t size_cells;
-    uint64_t reg_address;
-    uint32_t reg_size;
-    int compatible;
-    int has_reg;
-} FdtNode;
-
-static int compatible_virtio(const uint8_t *value, uint32_t length) {
-    static const char target[] = "virtio,mmio";
-    uint32_t at = 0;
-    while (at < length) {
-        uint32_t end = at;
-        while (end < length && value[end] != 0) {
-            ++end;
-        }
-        if (end - at == sizeof(target) - 1) {
-            uint32_t i = 0;
-            while (i < sizeof(target) - 1 && value[at + i] == (uint8_t)target[i]) {
-                ++i;
-            }
-            if (i == sizeof(target) - 1) {
-                return 1;
-            }
-        }
-        at = end + 1;
-    }
-    return 0;
-}
-
-static int fdt_find_virtio(const void *blob) {
-    if (blob == 0) {
-        return -1;
-    }
-    const uint8_t *bytes = blob;
-    if (load_be32(bytes) != FDT_MAGIC) {
-        return -1;
-    }
-    const uint32_t struct_offset = load_be32(bytes + 8);
-    const uint32_t strings_offset = load_be32(bytes + 12);
-    const uint32_t strings_size = load_be32(bytes + 32);
-    const uint32_t struct_size = load_be32(bytes + 36);
-    const uint8_t *cursor = bytes + struct_offset;
-    const uint8_t *limit = cursor + struct_size;
-    const uint8_t *strings = bytes + strings_offset;
-    FdtNode nodes[16] = {{0}};
-    int depth = -1;
-
-    while (cursor + 4 <= limit) {
-        const uint32_t token = load_be32(cursor);
-        cursor += 4;
-        if (token == FDT_BEGIN_NODE) {
-            const uint8_t *name_end = cursor;
-            while (name_end < limit && *name_end != 0) {
-                ++name_end;
-            }
-            if (name_end == limit || depth + 1 >= 16) {
-                return -1;
-            }
-            ++depth;
-            nodes[depth] = (FdtNode){ .address_cells = depth == 0 ? 2 : nodes[depth - 1].address_cells,
-                                      .size_cells = depth == 0 ? 1 : nodes[depth - 1].size_cells };
-            cursor = (const uint8_t *)(((uintptr_t)(name_end + 1) + 3U) & ~(uintptr_t)3U);
-        } else if (token == FDT_END_NODE) {
-            if (depth < 0) {
-                return -1;
-            }
-            FdtNode *node = &nodes[depth];
-            if (node->compatible && node->has_reg && node->reg_size >= 0x100U) {
-                volatile uint32_t *candidate = (volatile uint32_t *)(uintptr_t)node->reg_address;
-                if (candidate[0] == 0x74726976U && candidate[1] == 2U && candidate[2] == 2U) {
-                    if (device_count < 2) bases[device_count++] = (uintptr_t)node->reg_address;
-                }
-            }
-            --depth;
-        } else if (token == FDT_PROP) {
-            if (depth < 0 || cursor + 8 > limit) {
-                return -1;
-            }
-            const uint32_t length = load_be32(cursor);
-            const uint32_t name_offset = load_be32(cursor + 4);
-            cursor += 8;
-            if (cursor + length > limit || name_offset >= strings_size) {
-                return -1;
-            }
-            const char *name = (const char *)(strings + name_offset);
-            const uint8_t *value = cursor;
-            FdtNode *node = &nodes[depth];
-            if (name[0] == '#' && name[1] == 'a' && length == 4) {
-                node->address_cells = load_be32(value);
-            } else if (name[0] == '#' && name[1] == 's' && length == 4) {
-                node->size_cells = load_be32(value);
-            } else if (name[0] == 'c' && compatible_virtio(value, length)) {
-                node->compatible = 1;
-            } else if (name[0] == 'r' && name[1] == 'e' && name[2] == 'g' && depth > 0) {
-                const FdtNode *parent = &nodes[depth - 1];
-                if (parent->address_cells == 2 && parent->size_cells == 2 && length >= 16) {
-                    node->reg_address = ((uint64_t)load_be32(value) << 32) |
-                                        load_be32(value + 4);
-                    node->reg_size = load_be32(value + 12);
-                    node->has_reg = 1;
-                } else if (parent->address_cells == 1 && parent->size_cells == 1 && length >= 8) {
-                    node->reg_address = load_be32(value);
-                    node->reg_size = load_be32(value + 4);
-                    node->has_reg = 1;
-                }
-            }
-            cursor = (const uint8_t *)(((uintptr_t)(cursor + length) + 3U) & ~(uintptr_t)3U);
-        } else if (token == FDT_NOP) {
-            continue;
-        } else if (token == FDT_END) {
-            break;
-        } else {
-            return -1;
-        }
-    }
-    return device_count == 0 ? -1 : 0;
-}
-
-static void write_address(BlockDevice *target, uint32_t low_register, uintptr_t address) {
-    target->registers[low_register / 4] = (uint32_t)address;
-    target->registers[(low_register + 4) / 4] = (uint32_t)(address >> 32);
-}
-
 static int init_device(BlockDevice *target, uintptr_t base) {
     volatile uint32_t *device = (volatile uint32_t *)base;
     target->registers = device;
@@ -263,8 +89,7 @@ static int init_device(BlockDevice *target, uintptr_t base) {
         target->registers = 0;
         return -1;
     }
-    if (device[VIRTIO_MAGIC / 4] != 0x74726976U ||
-        device[VIRTIO_VERSION / 4] != 2U || device[VIRTIO_DEVICE_ID / 4] != 2U) {
+    if (!virtio_matches(device, VIRTIO_BLK)) {
         console_puts("[block] FDT device is not modern virtio-blk\n");
         target->registers = 0;
         return -1;
@@ -306,9 +131,9 @@ static int init_device(BlockDevice *target, uintptr_t base) {
     target->avail_ring.index = 0;
     target->used_ring.index = 0;
     device[VIRTIO_QUEUE_NUM / 4] = target->length;
-    write_address(target, VIRTIO_QUEUE_DESC_LOW, (uintptr_t)target->descriptor);
-    write_address(target, VIRTIO_QUEUE_AVAIL_LOW, (uintptr_t)&target->avail_ring);
-    write_address(target, VIRTIO_QUEUE_USED_LOW, (uintptr_t)&target->used_ring);
+    virtio_write_address(device, VIRTIO_QUEUE_DESC_LOW, (uintptr_t)target->descriptor);
+    virtio_write_address(device, VIRTIO_QUEUE_AVAIL_LOW, (uintptr_t)&target->avail_ring);
+    virtio_write_address(device, VIRTIO_QUEUE_USED_LOW, (uintptr_t)&target->used_ring);
     device[VIRTIO_QUEUE_READY / 4] = 1;
     device[VIRTIO_STATUS / 4] |= DEVICE_DRIVER_OK;
 
@@ -559,8 +384,14 @@ static int has_magic(const uint8_t *header, const char *magic) {
     return 1;
 }
 
-int block_init_from_fdt(const void *fdt) {
-    if (fdt_find_virtio(fdt) < 0) {
+int block_init_from_fdt(const Fdt *tree) {
+    unsigned int cursor = 0;
+    while (device_count < sizeof(bases) / sizeof(bases[0])) {
+        const uintptr_t base = virtio_next_mmio(tree, &cursor, VIRTIO_BLK, sizeof(uint64_t));
+        if (!base) break;
+        bases[device_count++] = base;
+    }
+    if (!device_count) {
         console_puts("[block] No modern VirtIO block device in FDT\n");
         return -1;
     }

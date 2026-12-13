@@ -1,14 +1,14 @@
 #ifndef WUWAOS_IRQ_H
 #define WUWAOS_IRQ_H
 
-#include <stdint.h>
+#include "arch/riscv/fdt.h"
 
 /* Bounded to one PLIC priority page; IRQ 0 is the no-pending sentinel. */
 #define IRQ_SOURCE_LIMIT 1024U
 /* Return nonzero after device ACK, zero for a spurious claim; never block here. */
 typedef int (*IrqService)(void *device);
 
-int irq_probe(const void *fdt, unsigned long hart_id);
+int irq_probe(const Fdt *tree, unsigned long hart_id);
 unsigned int irq_mmio_count(void);
 uintptr_t irq_mmio_base(unsigned int index);
 /* Boot-time registration only, before irq_start enables external interrupts. */

@@ -1,6 +1,6 @@
 #ifndef WUWAOS_INPUT_H
 #define WUWAOS_INPUT_H
-#include <stdint.h>
+#include "arch/riscv/fdt.h"
 
 typedef enum { INPUT_MESSAGE_POINTER, INPUT_MESSAGE_BUTTON, INPUT_MESSAGE_KEY, INPUT_MESSAGE_RESET } InputMessageType;
 typedef struct {
@@ -10,7 +10,7 @@ typedef struct {
     uint32_t x, y;
 } InputMessage;
 
-int input_probe(const void *fdt);
+int input_probe(const Fdt *tree);
 unsigned int input_device_count(void);
 uintptr_t input_mmio_base(unsigned int index);
 int input_init(void);

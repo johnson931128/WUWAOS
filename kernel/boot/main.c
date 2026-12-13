@@ -2,6 +2,7 @@
 #include "kernel/proc/process.h"
 #include "arch/riscv/trap.h"
 #include "arch/riscv/hart.h"
+#include "arch/riscv/fdt.h"
 #include "arch/riscv/irq.h"
 #include "kernel/mm/vm.h"
 #include "ui/boot/splash.h"
@@ -20,15 +21,15 @@ typedef struct {
     int input_found;
 } BootDevices;
 
-static BootDevices probe_boot_devices(unsigned long hart_id, const void *fdt) {
+static BootDevices probe_boot_devices(unsigned long hart_id, const Fdt *tree) {
     BootDevices devices;
-    (void)irq_probe(fdt, hart_id);
+    (void)irq_probe(tree, hart_id);
     for (unsigned int i = 0; i < irq_mmio_count(); ++i) vm_map_mmio(irq_mmio_base(i));
-    devices.block_ready = block_init_from_fdt(fdt) == 0;
+    devices.block_ready = block_init_from_fdt(tree) == 0;
     for (unsigned int i = 0; i < block_mmio_count(); ++i) vm_map_mmio(block_mmio_base(i));
-    devices.gpu_found = gpu_probe(fdt) == 0;
+    devices.gpu_found = gpu_probe(tree) == 0;
     if (devices.gpu_found) vm_map_mmio(gpu_mmio_base());
-    devices.input_found = input_probe(fdt) == 0;
+    devices.input_found = input_probe(tree) == 0;
     if (devices.input_found) {
         for (unsigned int i = 0; i < input_device_count(); ++i) {
             if (input_mmio_base(i)) vm_map_mmio(input_mmio_base(i));
@@ -63,7 +64,10 @@ void kernel_main(unsigned long hart_id, const void *fdt) {
     console_puts("WUWAOS booting...\n");
     console_puts("[trap] Direct entry installed\n");
 
-    const BootDevices devices = probe_boot_devices(hart_id, fdt);
+    /* The validated view borrows the DTB. VM still needs the original physical address. */
+    static Fdt parsed; /* Keep the node index off the small boot stack. */
+    const Fdt *tree = fdt_open(&parsed, fdt) == 0 ? &parsed : 0;
+    const BootDevices devices = probe_boot_devices(hart_id, tree);
     vm_init(fdt);
     const int desktop_interactive = start_desktop(&devices);
     start_kernel_services(devices.block_ready);
@@ -72,6 +76,6 @@ void kernel_main(unsigned long hart_id, const void *fdt) {
         desktop_start_cursor();
     }
     kernel_lock_acquire();
-    hart_start_others(fdt);
+    hart_start_others(tree);
     process_start();
 }

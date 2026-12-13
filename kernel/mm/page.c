@@ -1,3 +1,4 @@
+#include "arch/riscv/fdt.h"
 #include "kernel/mm/page.h"
 #include "kernel/io/console.h"
 
@@ -10,11 +11,6 @@ static uintptr_t pool_start, pool_end;
 static size_t free_count, total_count;
 static uint8_t allocated[(RAM_END - RAM_BASE) / PAGE_SIZE / 8];
 extern unsigned char __kernel_end[];
-
-static uint32_t big_endian(const uint8_t *bytes) {
-    return ((uint32_t)bytes[0] << 24) | ((uint32_t)bytes[1] << 16) |
-           ((uint32_t)bytes[2] << 8) | bytes[3];
-}
 
 static _Noreturn void page_panic(const char *message) {
     console_puts("[page] ");
@@ -30,8 +26,8 @@ void page_init(const void *fdt) {
         page_panic("FDT outside the supported 128 MiB board layout");
     }
     const uint8_t *header = fdt;
-    const uint32_t length = big_endian(header + 4);
-    if (big_endian(header) != 0xd00dfeedU || length < 40 || length > RAM_END - address) {
+    const uint32_t length = fdt_be32(header + 4);
+    if (fdt_be32(header) != 0xd00dfeedU || length < 40 || length > RAM_END - address) {
         page_panic("Invalid FDT header or extent");
     }
     /* Conservatively reserve the FDT and everything above it, not just its bytes. */

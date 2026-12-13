@@ -1,5 +1,4 @@
 #include "arch/riscv/hart.h"
-#include "arch/riscv/fdt.h"
 #include "arch/riscv/clock.h"
 #include "arch/riscv/sbi.h"
 #include "arch/riscv/timer.h"
@@ -77,17 +76,16 @@ void hart_invalidate_remote_tlbs(void) {
     }
 }
 
-void hart_start_others(const void *fdt) {
+void hart_start_others(const Fdt *tree) {
     __atomic_store_n(&online_mask, 1UL << hart_id(), __ATOMIC_RELEASE);
     if (!sbi_smp_available()) return;
-    Fdt tree;
-    if (fdt_open(&tree, fdt) < 0) return;
-    for (unsigned i = 0; i < tree.count; ++i) {
+    if (!tree) return;
+    for (unsigned i = 0; i < tree->count; ++i) {
         uint32_t length;
-        const uint8_t *type = fdt_property(&tree, i, "device_type", &length);
+        const uint8_t *type = fdt_property(tree, i, "device_type", &length);
         if (!type || length != 4 || type[0] != 'c' || type[1] != 'p' || type[2] != 'u' || type[3]) continue;
         uint64_t id, size;
-        if (fdt_reg(&tree, i, &id, &size) < 0 || id >= HART_LIMIT || id == hart_id()) continue;
+        if (fdt_reg(tree, i, &id, &size) < 0 || id >= HART_LIMIT || id == hart_id()) continue;
         if (sbi_hart_start(id, (uintptr_t)hart_secondary_entry) != 0) continue;
         const uint64_t deadline = clock_ticks() + clock_ms_ticks(1000);
         while (!(hart_online_mask() & (1UL << id)) && (int64_t)(clock_ticks() - deadline) < 0) {}

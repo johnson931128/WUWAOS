@@ -1,5 +1,4 @@
 #include "arch/riscv/irq.h"
-#include "arch/riscv/fdt.h"
 #include "kernel/io/console.h"
 
 #define PAGE_BYTES 4096UL
@@ -78,29 +77,28 @@ static int interrupt_parent(const Fdt *tree, unsigned int node, uint32_t *phandl
     return -1;
 }
 
-int irq_probe(const void *blob, unsigned long hart_id) {
+int irq_probe(const Fdt *tree, unsigned long hart_id) {
     /* Optional, boot-only facility: unsupported trees leave external IRQs disabled. */
     __asm__ volatile("csrc sie, %0" : : "r"(SEIE) : "memory");
     available = enabled = 0;
     route_count = 0;
-    Fdt tree;
-    if (fdt_open(&tree, blob) < 0) return unavailable("Unsupported or malformed DTB");
+    if (!tree) return unavailable("Unsupported or malformed DTB");
     int selected = -1;
     uint64_t base = 0, size = 0;
-    for (unsigned int i = 0; i < tree.count; ++i) {
-        if (!fdt_compatible(&tree, i, "riscv,plic0") &&
-            !fdt_compatible(&tree, i, "sifive,plic-1.0.0")) continue;
+    for (unsigned int i = 0; i < tree->count; ++i) {
+        if (!fdt_compatible(tree, i, "riscv,plic0") &&
+            !fdt_compatible(tree, i, "sifive,plic-1.0.0")) continue;
         uint32_t candidate_context;
-        if (plic_context(&tree, i, hart_id, &candidate_context) < 0) continue;
+        if (plic_context(tree, i, hart_id, &candidate_context) < 0) continue;
         if (selected >= 0) return unavailable("Ambiguous boot-hart PLIC contexts");
-        if (fdt_reg(&tree, i, &base, &size) < 0) return unavailable("Unsupported PLIC register range");
+        if (fdt_reg(tree, i, &base, &size) < 0) return unavailable("Unsupported PLIC register range");
         supervisor_context = candidate_context;
         selected = (int)i;
     }
     if (selected < 0) return unavailable("No supported boot-hart supervisor PLIC");
     uint32_t cells;
-    if (fdt_u32(&tree, (unsigned int)selected, "#interrupt-cells", &cells) < 0 || cells != 1U ||
-        fdt_u32(&tree, (unsigned int)selected, "riscv,ndev", &source_count) < 0 ||
+    if (fdt_u32(tree, (unsigned int)selected, "#interrupt-cells", &cells) < 0 || cells != 1U ||
+        fdt_u32(tree, (unsigned int)selected, "riscv,ndev", &source_count) < 0 ||
         !source_count || source_count >= IRQ_SOURCE_LIMIT || supervisor_context >= PLIC_CONTEXT_LIMIT) {
         return unavailable("Unsupported PLIC source/context geometry");
     }
@@ -112,14 +110,14 @@ int irq_probe(const void *blob, unsigned long hart_id) {
     context_base = plic_base + (uintptr_t)context_offset;
 
     /* Bind routes by their interrupt-parent phandle, never by VirtIO slot order. */
-    for (unsigned int i = 0; i < tree.count; ++i) {
-        const int uart = fdt_compatible(&tree, i, "ns16550a");
-        if (!uart && !fdt_compatible(&tree, i, "virtio,mmio")) continue;
+    for (unsigned int i = 0; i < tree->count; ++i) {
+        const int uart = fdt_compatible(tree, i, "ns16550a");
+        if (!uart && !fdt_compatible(tree, i, "virtio,mmio")) continue;
         uint32_t parent, length;
-        if (interrupt_parent(&tree, i, &parent) < 0 || fdt_phandle(&tree, parent) != selected) continue;
-        const uint8_t *interrupt = fdt_property(&tree, i, "interrupts", &length);
+        if (interrupt_parent(tree, i, &parent) < 0 || fdt_phandle(tree, parent) != selected) continue;
+        const uint8_t *interrupt = fdt_property(tree, i, "interrupts", &length);
         uint64_t address, span;
-        if (!interrupt || length != 4U || fdt_reg(&tree, i, &address, &span) < 0 ||
+        if (!interrupt || length != 4U || fdt_reg(tree, i, &address, &span) < 0 ||
             (address & (PAGE_BYTES - 1U)) || address >= (1UL << 38) || span < (uart ? 8U : 0x100U)) {
             return unavailable("Unsupported MMIO interrupt route");
         }

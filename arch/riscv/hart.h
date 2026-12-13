@@ -4,7 +4,7 @@
 #define HART_LIMIT 8
 #define HART_BOOT_STACK 16384
 #ifndef __ASSEMBLER__
-#include <stdint.h>
+#include "arch/riscv/fdt.h"
 
 static inline unsigned hart_id(void) {
 #ifdef __riscv
@@ -16,7 +16,7 @@ static inline unsigned hart_id(void) {
 #endif
 }
 
-void hart_start_others(const void *fdt);
+void hart_start_others(const Fdt *tree);
 void kernel_lock_acquire(void);
 void kernel_lock_release(void);
 int kernel_lock_held(void);
