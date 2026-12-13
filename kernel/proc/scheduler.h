@@ -5,8 +5,8 @@
 
 #define SCHEDULER_QUANTUM_MS 50UL
 
-/* Called in the single-core kernel with interrupts disabled.
-   thread.c owns state transitions; enqueue requires THREAD_READY. */
+/* Runtime callers hold the shared kernel lock with SIE clear.
+   process.c owns state transitions; enqueue requires THREAD_READY. */
 void scheduler_init(void);
 void scheduler_enqueue(Thread *thread);
 void scheduler_remove(Thread *thread);

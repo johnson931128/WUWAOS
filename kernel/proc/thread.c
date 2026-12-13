@@ -3,6 +3,7 @@
 #include "kernel/proc/process.h"
 #include "kernel/mm/vm.h"
 #include "kernel/io/console.h"
+#include "syscall_numbers.h"
 #include <limits.h>
 
 #define THREAD_KERNEL_STACK_SIZE (16UL * 1024UL)
@@ -17,6 +18,27 @@ static long next_tid = 1;
 static _Noreturn void thread_panic(const char *message) {
     console_puts("[thread] "); console_puts(message); console_putc('\n');
     kernel_idle();
+}
+
+const char *thread_state_name(ThreadState state) {
+    static const char *names[] = { "Unused", "New", "Ready", "Running", "Waiting", "Zombie" };
+    return names[state];
+}
+
+int thread_cancel_defer_enter(void) {
+    Thread *thread = thread_current_or_null();
+    if (!thread) return 0;
+    if (thread->cancel_defer_depth == UINT_MAX) return ERR_INVALID;
+    ++thread->cancel_defer_depth;
+    return 0;
+}
+
+int thread_cancel_defer_leave(void) {
+    Thread *thread = thread_current_or_null();
+    if (!thread) return 0;
+    if (!thread->cancel_defer_depth) return ERR_INVALID;
+    --thread->cancel_defer_depth;
+    return 0;
 }
 
 void thread_init(void) {
@@ -34,8 +56,7 @@ int thread_process_slot_count(Process *process) {
 }
 
 static Thread *allocate_thread(Process *process, int stack_slot) {
-    if (!process || thread_process_slot_count(process) >= PROCESS_THREAD_LIMIT ||
-        next_tid == LONG_MAX) return 0;
+    if (next_tid == LONG_MAX) return 0;
     for (int i = 0; i < THREAD_LIMIT; ++i) {
         Thread *thread = &threads[i];
         if (thread->state != THREAD_UNUSED) continue;
@@ -55,9 +76,21 @@ Thread *thread_allocate(Process *process) {
     return allocate_thread(process, -1);
 }
 
-Thread *thread_allocate_extra(Process *process, int stack_slot) {
-    if (stack_slot < 0 || stack_slot >= (int)THREAD_EXTRA_STACK_SLOTS) return 0;
-    return allocate_thread(process, stack_slot);
+Thread *thread_allocate_extra(Process *process) {
+    if (!process) return 0;
+    /* NEW and unjoined ZOMBIE threads still own their stack slots. */
+    unsigned char used[THREAD_EXTRA_STACK_SLOTS] = {0};
+    int count = 0;
+    for (int i = 0; i < THREAD_LIMIT; ++i) {
+        const Thread *thread = &threads[i];
+        if (thread->state == THREAD_UNUSED || thread->process != process) continue;
+        if (++count >= PROCESS_THREAD_LIMIT) return 0;
+        if ((unsigned)thread->user_stack_slot < THREAD_EXTRA_STACK_SLOTS)
+            used[thread->user_stack_slot] = 1;
+    }
+    for (unsigned slot = 0; slot < THREAD_EXTRA_STACK_SLOTS; ++slot)
+        if (!used[slot]) return allocate_thread(process, (int)slot);
+    return 0;
 }
 
 void thread_release(Thread *thread) {
@@ -72,14 +105,16 @@ void thread_release(Thread *thread) {
     if (process) process->retired_cpu_ticks += thread->cpu_ticks;
     if (process && process->thread == thread) {
         process->thread = 0;
-        for (int i = 0; i < THREAD_LIMIT; ++i)
-            if (&threads[i] != thread && threads[i].state != THREAD_UNUSED &&
-                threads[i].process == process && threads[i].state != THREAD_ZOMBIE) {
-                process->thread = &threads[i]; break;
+        for (int i = 0; i < THREAD_LIMIT; ++i) {
+            Thread *candidate = &threads[i];
+            if (candidate == thread || candidate->state == THREAD_UNUSED || candidate->process != process)
+                continue;
+            if (!process->thread) process->thread = candidate;
+            if (candidate->state != THREAD_ZOMBIE) {
+                process->thread = candidate;
+                break;
             }
-        for (int i = 0; i < THREAD_LIMIT; ++i)
-            if (!process->thread && &threads[i] != thread && threads[i].state != THREAD_UNUSED &&
-                threads[i].process == process) { process->thread = &threads[i]; break; }
+        }
     }
     *thread = (Thread){0};
 }

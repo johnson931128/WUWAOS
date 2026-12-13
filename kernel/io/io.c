@@ -397,48 +397,25 @@ static long pipe_write(Process *process, Pipe *pipe, uintptr_t buffer, size_t le
     return (long)amount;
 }
 
-static long pipe_read_wait(Process *process, int value, uintptr_t buffer, size_t length) {
+static long pipe_wait(Process *process, int value, uintptr_t buffer, size_t length, OfdType end) {
+    const long closed = end == OFD_PIPE_READ ? ERR_IO : ERR_BROKEN_PIPE;
     for (;;) {
         OpenFile *ofd = get_ofd(value);
-        if (!ofd || ofd->type != OFD_PIPE_READ || ofd->pipe < 0 || ofd->pipe >= PIPE_LIMIT)
+        if (!ofd || ofd->type != end || ofd->pipe < 0 || ofd->pipe >= PIPE_LIMIT)
             return ERR_BAD_FD;
         Pipe *pipe = &pipes[ofd->pipe];
         uint32_t generation;
         uint64_t sequence;
         if (!pipe->used || event_source_snapshot(&pipe->event, &generation, &sequence) < 0)
-            return ERR_IO;
+            return closed;
         const int gate_error = kernel_gate_enter(&pipe_gates[ofd->pipe]);
         if (gate_error < 0) return gate_error;
         if (!pipe->used || pipe->generation != generation) {
             (void)kernel_gate_leave(&pipe_gates[ofd->pipe]);
-            return ERR_IO;
+            return closed;
         }
-        const long result = pipe_read(process, pipe, buffer, length);
-        const int leave_error = kernel_gate_leave(&pipe_gates[ofd->pipe]);
-        if (leave_error < 0) return leave_error;
-        if (result != IO_PENDING) return result;
-        const long wait = thread_wait_event(&pipe->event, generation, sequence, 0, ERR_TIMED_OUT);
-        if (wait < 0) return wait;
-    }
-}
-
-static long pipe_write_wait(Process *process, int value, uintptr_t buffer, size_t length) {
-    for (;;) {
-        OpenFile *ofd = get_ofd(value);
-        if (!ofd || ofd->type != OFD_PIPE_WRITE || ofd->pipe < 0 || ofd->pipe >= PIPE_LIMIT)
-            return ERR_BAD_FD;
-        Pipe *pipe = &pipes[ofd->pipe];
-        uint32_t generation;
-        uint64_t sequence;
-        if (!pipe->used || event_source_snapshot(&pipe->event, &generation, &sequence) < 0)
-            return ERR_BROKEN_PIPE;
-        const int gate_error = kernel_gate_enter(&pipe_gates[ofd->pipe]);
-        if (gate_error < 0) return gate_error;
-        if (!pipe->used || pipe->generation != generation) {
-            (void)kernel_gate_leave(&pipe_gates[ofd->pipe]);
-            return ERR_BROKEN_PIPE;
-        }
-        const long result = pipe_write(process, pipe, buffer, length);
+        const long result = end == OFD_PIPE_READ ? pipe_read(process, pipe, buffer, length)
+                                                 : pipe_write(process, pipe, buffer, length);
         const int leave_error = kernel_gate_leave(&pipe_gates[ofd->pipe]);
         if (leave_error < 0) return leave_error;
         if (result != IO_PENDING) return result;
@@ -487,7 +464,7 @@ static long io_read_pinned(Process *process, int value, uintptr_t buffer, size_t
         return console_read_line(process, id, buffer, length);
     }
     if (ofd && ofd->type == OFD_PIPE_READ) {
-        return pipe_read_wait(process, value, buffer, length);
+        return pipe_wait(process, value, buffer, length, OFD_PIPE_READ);
     }
     if (ofd && ofd->type == OFD_DIRECTORY) {
         if (length < sizeof(WuwaDirEntry)) return ERR_INVALID;
@@ -546,7 +523,7 @@ static long io_write_pinned(Process *process, int value, uintptr_t buffer, size_
         return tty_output_write(id, staging, length);
     }
     if (ofd && ofd->type == OFD_PIPE_WRITE) {
-        return pipe_write_wait(process, value, buffer, length);
+        return pipe_wait(process, value, buffer, length, OFD_PIPE_WRITE);
     }
     if (ofd && ofd->type == OFD_FILE) {
         unsigned char staging[512];

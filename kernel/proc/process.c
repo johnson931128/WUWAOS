@@ -59,40 +59,6 @@ int thread_runtime_nonblocking(void) {
     return irq_in_handler() || poll_context_depth != 0 || (runtime_started && process_current_or_null() == 0);
 }
 
-void thread_gate_acquired(Thread *thread) {
-    if (!thread) return;
-    if (thread->internal_gate_depth == UINT_MAX) {
-        console_puts("[gate] Thread gate depth overflow\n");
-        kernel_idle();
-    }
-    ++thread->internal_gate_depth;
-}
-
-void thread_gate_released(Thread *thread) {
-    if (!thread) return;
-    if (!thread->internal_gate_depth) {
-        console_puts("[gate] Thread gate depth underflow\n");
-        kernel_idle();
-    }
-    --thread->internal_gate_depth;
-}
-
-int thread_cancel_defer_enter(void) {
-    Thread *thread = thread_current_or_null();
-    if (!thread) return 0;
-    if (thread->cancel_defer_depth == UINT_MAX) return ERR_INVALID;
-    ++thread->cancel_defer_depth;
-    return 0;
-}
-
-int thread_cancel_defer_leave(void) {
-    Thread *thread = thread_current_or_null();
-    if (!thread) return 0;
-    if (!thread->cancel_defer_depth) return ERR_INVALID;
-    --thread->cancel_defer_depth;
-    return 0;
-}
-
 static int thread_event_waiting(void) {
     for (int i = 0; i < THREAD_LIMIT; ++i)
         if (thread_slot(i)->event_wait.active && !thread_slot(i)->event_wait.completed) return 1;
@@ -121,6 +87,21 @@ static _Noreturn void first_run(void) {
     user_enter(thread_current()->frame);
 }
 
+static void prepare_first_run(Thread *thread, uintptr_t stack_top, uintptr_t pc) {
+    thread->user_stack_top = stack_top;
+    thread->frame = (TrapFrame *)(thread->kernel_stack_top - TF_SIZE);
+    thread->context.ra = (uintptr_t)first_run;
+    thread->context.sp = (uintptr_t)thread->frame;
+    thread->frame->registers[2] = stack_top;
+    thread->frame->sepc = pc;
+    uintptr_t status;
+    __asm__ volatile("csrr %0, sstatus" : "=r"(status));
+    /* Return to U-mode with SPIE set, SUM/MXR clear and FP/vector state off. */
+    thread->frame->sstatus = (status &
+        ~((1UL << 8) | (1UL << 5) | (1UL << 1) | (1UL << 18) | (1UL << 19) |
+          (3UL << 13) | (3UL << 9))) | (1UL << 5);
+}
+
 static void suspend_current(void) {
     Thread *thread = thread_current();
     uintptr_t status;
@@ -137,11 +118,6 @@ static void suspend_current(void) {
 
 const char *process_state_name(ProcessState state) {
     static const char *names[] = { "Unused", "New", "Live", "Dying", "Zombie" };
-    return names[state];
-}
-
-const char *thread_state_name(ThreadState state) {
-    static const char *names[] = { "Unused", "New", "Ready", "Running", "Waiting", "Zombie" };
     return names[state];
 }
 
@@ -224,20 +200,9 @@ long thread_create(uintptr_t entry, uintptr_t argument, uintptr_t trampoline) {
     Process *process = process_current();
     Thread *caller = thread_current();
     if (process->state != PROCESS_LIVE || process->image_changing) return ERR_BUSY;
-    if (thread_process_slot_count(process) >= PROCESS_THREAD_LIMIT) return ERR_NO_SLOT;
-    int slot = -1;
-    for (int candidate = 0; candidate < (int)THREAD_EXTRA_STACK_SLOTS; ++candidate) {
-        int used = 0;
-        for (int i = 0; i < THREAD_LIMIT; ++i) {
-            Thread *thread = thread_slot(i);
-            if (thread->state != THREAD_UNUSED && thread->process == process &&
-                thread->user_stack_slot == candidate) { used = 1; break; }
-        }
-        if (!used) { slot = candidate; break; }
-    }
-    if (slot < 0) return ERR_NO_SLOT;
-    Thread *thread = thread_allocate_extra(process, slot);
+    Thread *thread = thread_allocate_extra(process);
     if (!thread) return ERR_NO_SLOT;
+    const int slot = thread->user_stack_slot;
     int executable = vm_user_executable(process->page_table, entry, 2);
     if (executable > 0) executable = vm_user_executable(process->page_table, trampoline, 2);
     if (executable <= 0) {
@@ -277,20 +242,11 @@ long thread_create(uintptr_t entry, uintptr_t argument, uintptr_t trampoline) {
         thread_release(thread);
         return error < 0 ? error : ERR_INTERRUPTED;
     }
-    thread->user_stack_top = USER_THREAD_STACK_BASE + (uintptr_t)slot * USER_THREAD_STACK_STRIDE + USER_THREAD_STACK_STRIDE;
-    thread->frame = (TrapFrame *)(thread->kernel_stack_top - TF_SIZE);
-    thread->context.ra = (uintptr_t)first_run;
-    thread->context.sp = (uintptr_t)thread->frame;
-    thread->frame->registers[2] = thread->user_stack_top;
+    const uintptr_t top = USER_THREAD_STACK_BASE + (uintptr_t)(slot + 1) * USER_THREAD_STACK_STRIDE;
+    prepare_first_run(thread, top, trampoline);
     thread->frame->registers[3] = caller->frame->registers[3];
     thread->frame->registers[10] = entry;
     thread->frame->registers[11] = argument;
-    thread->frame->sepc = trampoline;
-    uintptr_t status;
-    __asm__ volatile("csrr %0, sstatus" : "=r"(status));
-    thread->frame->sstatus = (status &
-        ~((1UL << 8) | (1UL << 5) | (1UL << 1) | (1UL << 18) | (1UL << 19) | (3UL << 13) | (3UL << 9))) |
-        (1UL << 5);
     __asm__ volatile("fence rw, rw" : : : "memory");
     thread_transition(thread, THREAD_READY, "created");
     return thread->tid;
@@ -513,18 +469,8 @@ static long create_process(long program, long parent_pid, uintptr_t fork_source,
         discard_initial_thread(process);
         return error < 0 ? error : ERR_NO_MEMORY;
     }
-    process->thread->user_stack_top = USER_STACK_TOP;
-    process->thread->frame = (TrapFrame *)(process->thread->kernel_stack_top - TF_SIZE);
-    process->thread->context.ra = (uintptr_t)first_run;
-    process->thread->context.sp = (uintptr_t)process->thread->frame; /* 16-byte aligned, below frame. */
-    process->thread->frame->registers[2] = USER_STACK_TOP;
+    prepare_first_run(process->thread, USER_STACK_TOP, USER_ENTRY);
     process->thread->frame->registers[10] = (uint64_t)program;
-    process->thread->frame->sepc = USER_ENTRY;
-    uintptr_t status;
-    __asm__ volatile("csrr %0, sstatus" : "=r"(status));
-    process->thread->frame->sstatus = (status &
-        ~((1UL << 8) | (1UL << 5) | (1UL << 1) | (1UL << 18) | (1UL << 19) |
-          (3UL << 13) | (3UL << 9))) | (1UL << 5); /* SPIE: sret enables S interrupts. */
     if (publish) {
         publish_process(process, "initialized");
     }
@@ -1210,6 +1156,12 @@ long process_list(void) {
         if (thread_slot(i)->state == THREAD_UNUSED) ++free_threads;
     console_puts("Free TCB slots: "); console_number(free_threads); console_putc('\n');
     scheduler_print_ready();
+    irq_print_stats();
+    fs_print_cache_stats();
+    console_puts("Online hart mask="); console_hex(hart_online_mask());
+    console_puts(" kernel_preemptions="); console_number(trap_kernel_preemptions()); console_putc('\n');
+    kernel_lock_print_stats();
+    block_print_stats();
     page_print_stats();
     return count;
 }

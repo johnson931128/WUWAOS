@@ -19,12 +19,6 @@ static Thread *owner, *waiter;
 static KernelGate gate;
 static long mutex;
 
-void fs_print_cache_stats(void) {}
-unsigned long hart_online_mask(void) { return 1; }
-void kernel_lock_print_stats(void) {}
-uint64_t trap_kernel_preemptions(void) { return 0; }
-void console_hex(unsigned long value) { (void)value; }
-
 void console_puts(const char *s) { (void)s; }
 void console_putc(char c) { (void)c; }
 void console_number(long n) { (void)n; }
@@ -33,12 +27,6 @@ int vm_unmap_kernel_guard(uintptr_t address) {
     CHECK((address & 4095U) == 0); ++guards; return 0;
 }
 uint64_t timer_interrupt_count(void) { return 0; }
-void irq_print_stats(void) { }
-void block_print_stats(void) { }
-void thread_gate_acquired(Thread *t) { if (t) ++t->internal_gate_depth; }
-void thread_gate_released(Thread *t) {
-    if (t) { CHECK(t->internal_gate_depth); --t->internal_gate_depth; }
-}
 int thread_wait_allowed(void) { return thread_current_or_null() != 0; }
 void thread_event_notify(KernelEventSource *s, uint32_t generation, long result) {
     (void)s; (void)generation; (void)result; ++notifications;
@@ -88,7 +76,7 @@ int main(void) {
     waiter = b.thread = thread_allocate(&b);
     CHECK(owner && waiter && owner != waiter && owner->tid != waiter->tid);
     CHECK(owner->process == &a && waiter->process == &b);
-    CHECK(thread_allocate(&a) == 0); /* Stage A enforces one initial TCB. */
+    CHECK(thread_allocate(&a) == 0);
     CHECK(owner->kernel_stack_top != waiter->kernel_stack_top);
     uintptr_t bottom, top;
     CHECK(thread_stack_guard_bounds(owner->kernel_stack_top - 16384U - 4096U, &bottom, &top));
@@ -109,11 +97,38 @@ int main(void) {
     CHECK(!scheduler_next() && !owner->ready_queued);
     puts("PASS: TCB Ready queue FIFO, duplicate enqueue, rotation and removal");
 
-    /* Synthetic same-PCB threads exercise identity even before user create exists. */
+    Thread *extra[THREAD_EXTRA_STACK_SLOTS];
+    for (unsigned i = 0; i < THREAD_EXTRA_STACK_SLOTS; ++i) {
+        extra[i] = thread_allocate_extra(&a);
+        CHECK(extra[i] && extra[i]->user_stack_slot == (int)i);
+    }
+    extra[1]->state = THREAD_ZOMBIE;
+    CHECK(!thread_allocate_extra(&a));
+    thread_release(extra[1]);
+    extra[1] = thread_allocate_extra(&a);
+    CHECK(extra[1] && extra[1]->user_stack_slot == 1);
+    scheduler_enqueue(owner);
+    extra[0]->state = THREAD_READY;
+    scheduler_enqueue(extra[0]); scheduler_enqueue(waiter);
+    scheduler_remove(extra[0]); scheduler_remove(waiter);
+    scheduler_enqueue(extra[0]);
+    CHECK(scheduler_next() == owner && scheduler_next() == extra[0] && !scheduler_ready_count());
+    extra[0]->state = THREAD_NEW;
+    for (unsigned i = 0; i < THREAD_EXTRA_STACK_SLOTS; ++i) thread_release(extra[i]);
+    puts("PASS: stack slot exhaustion, zombie retention, reuse and middle/tail removal");
+
+    /* Temporarily share a PCB to isolate TID ownership. */
     waiter->process = &a;
     owner->state = waiter->state = THREAD_RUNNING;
     thread_set_current(owner);
+    CHECK(kernel_gate_enter(NULL) == ERR_INVALID);
+    owner->kill_pending = 1;
+    CHECK(kernel_gate_enter(&gate) == ERR_INTERRUPTED);
+    CHECK(thread_cancel_defer_enter() == 0);
     CHECK(kernel_gate_enter(&gate) == 0 && kernel_gate_enter(&gate) == 0);
+    CHECK(owner->internal_gate_depth == 2);
+    CHECK(thread_cancel_defer_leave() == 0 && thread_cancel_defer_leave() == ERR_INVALID);
+    owner->kill_pending = 0;
     CHECK(gate.owner == owner && gate.owner_tid == owner->tid && gate.depth == 2);
     thread_set_current(waiter);
     CHECK(kernel_gate_try_enter(&gate) == ERR_BUSY);

@@ -1,11 +1,6 @@
 #include "kernel/proc/scheduler.h"
 #include "kernel/io/console.h"
 #include "arch/riscv/timer.h"
-#include "arch/riscv/irq.h"
-#include "kernel/fs/fs.h"
-#include "arch/riscv/hart.h"
-#include "arch/riscv/trap.h"
-#include "drivers/virtio/block.h"
 
 typedef struct {
     Thread *head;
@@ -38,18 +33,23 @@ void scheduler_enqueue(Thread *thread) {
     ++ready_queue.count;
 }
 
+static void unlink_ready(Thread *previous, Thread *entry) {
+    if (previous != 0) {
+        previous->ready_next = entry->ready_next;
+    } else {
+        ready_queue.head = entry->ready_next;
+    }
+    if (ready_queue.tail == entry) {
+        ready_queue.tail = previous;
+    }
+    entry->ready_next = 0;
+    entry->ready_queued = 0;
+    --ready_queue.count;
+}
+
 Thread *scheduler_next(void) {
     Thread *next = ready_queue.head;
-    if (next == 0) {
-        return 0;
-    }
-    ready_queue.head = next->ready_next;
-    if (ready_queue.head == 0) {
-        ready_queue.tail = 0;
-    }
-    next->ready_next = 0;
-    next->ready_queued = 0;
-    --ready_queue.count;
+    if (next) unlink_ready(0, next);
     return next;
 }
 
@@ -69,17 +69,7 @@ void scheduler_remove(Thread *thread) {
         console_puts("[scheduler] Inconsistent ready queue\n");
         kernel_idle();
     }
-    if (previous != 0) {
-        previous->ready_next = entry->ready_next;
-    } else {
-        ready_queue.head = entry->ready_next;
-    }
-    if (ready_queue.tail == entry) {
-        ready_queue.tail = previous;
-    }
-    entry->ready_next = 0;
-    entry->ready_queued = 0;
-    --ready_queue.count;
+    unlink_ready(previous, entry);
 }
 
 void scheduler_print_ready(void) {
@@ -100,10 +90,4 @@ void scheduler_print_ready(void) {
         }
     }
     console_putc('\n');
-    irq_print_stats();
-    fs_print_cache_stats();
-    console_puts("Online hart mask="); console_hex(hart_online_mask());
-    console_puts(" kernel_preemptions="); console_number(trap_kernel_preemptions()); console_putc('\n');
-    kernel_lock_print_stats();
-    block_print_stats();
 }

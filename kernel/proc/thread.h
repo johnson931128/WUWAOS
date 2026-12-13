@@ -49,7 +49,7 @@ typedef struct ThreadControlBlock {
 /* TCB storage and lifecycle; user create/join/exit ABI is implemented below. */
 void thread_init(void);
 Thread *thread_allocate(struct ProcessControlBlock *process);
-Thread *thread_allocate_extra(struct ProcessControlBlock *process, int stack_slot);
+Thread *thread_allocate_extra(struct ProcessControlBlock *process);
 void thread_release(Thread *thread);
 Thread *thread_slot(int slot);
 Thread *thread_current(void);
@@ -75,8 +75,6 @@ void thread_kernel_call_enter(void);
 void thread_kernel_call_return(void);
 int thread_wait_allowed(void);
 int thread_runtime_nonblocking(void);
-void thread_gate_acquired(Thread *thread);
-void thread_gate_released(Thread *thread);
 int thread_cancel_defer_enter(void);
 int thread_cancel_defer_leave(void);
 long thread_create(uintptr_t entry, uintptr_t argument, uintptr_t trampoline);

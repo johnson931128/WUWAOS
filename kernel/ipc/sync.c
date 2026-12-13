@@ -118,7 +118,7 @@ long sync_call(long operation, long argument) {
     return ERR_INVALID;
 }
 
-void sync_thread_cleanup(Thread *thread) {
+static void detach_waiter(Thread *thread) {
     SyncObject *waiting = lookup(thread->sync_wait_handle);
     if (waiting) {
         remove_waiter(waiting, thread);
@@ -128,6 +128,10 @@ void sync_thread_cleanup(Thread *thread) {
     }
     thread->sync_wait_handle = 0;
     thread->sync_next = 0;
+}
+
+void sync_thread_cleanup(Thread *thread) {
+    detach_waiter(thread);
     for (int i = 0; i < SYNC_LIMIT; ++i) {
         SyncObject *object = &objects[i];
         if (object->kind == SYNC_MUTEX && object->owner == thread) {
@@ -139,13 +143,6 @@ void sync_thread_cleanup(Thread *thread) {
 }
 
 void sync_thread_cancel_wait(Thread *thread) {
-    SyncObject *waiting = lookup(thread->sync_wait_handle);
-    if (waiting) {
-        remove_waiter(waiting, thread);
-        if (waiting->poisoned || (waiting->kind == SYNC_MUTEX && !waiting->owner) ||
-            (waiting->kind == SYNC_SEMAPHORE && waiting->value > 0)) wake_one(waiting);
-    }
-    thread->sync_wait_handle = 0;
-    thread->sync_next = 0;
+    detach_waiter(thread);
     thread_wake_sync(thread);
 }

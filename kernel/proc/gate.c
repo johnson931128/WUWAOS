@@ -1,7 +1,26 @@
 #include "kernel/proc/gate.h"
 #include "kernel/proc/thread.h"
 #include "syscall_numbers.h"
+#include "kernel/io/console.h"
 #include <limits.h>
+
+static void thread_gate_acquired(Thread *thread) {
+    if (!thread) return;
+    if (thread->internal_gate_depth == UINT_MAX) {
+        console_puts("[gate] Thread gate depth overflow\n");
+        kernel_idle();
+    }
+    ++thread->internal_gate_depth;
+}
+
+static void thread_gate_released(Thread *thread) {
+    if (!thread) return;
+    if (!thread->internal_gate_depth) {
+        console_puts("[gate] Thread gate depth underflow\n");
+        kernel_idle();
+    }
+    --thread->internal_gate_depth;
+}
 
 int kernel_gate_init(KernelGate *gate) {
     if (!gate) return ERR_INVALID;
@@ -17,28 +36,23 @@ static int owner_matches(const KernelGate *gate, const Thread *thread) {
 }
 
 int kernel_gate_try_enter(KernelGate *gate) {
-    if (!gate || kernel_gate_init(gate) < 0) return ERR_INVALID;
+    if (kernel_gate_init(gate) < 0) return ERR_INVALID;
     Thread *thread = thread_current_or_null();
     if (thread && thread->kill_pending && !thread->cancel_defer_depth) return ERR_INTERRUPTED;
     if (gate->depth) {
         if (!owner_matches(gate, thread)) return ERR_BUSY;
         if (gate->depth == UINT_MAX) return ERR_INVALID;
-        ++gate->depth;
-        thread_gate_acquired(thread);
-        return 0;
+    } else {
+        gate->owner = thread;
+        gate->owner_tid = thread ? thread->tid : 0;
     }
-    gate->owner = thread;
-    gate->owner_tid = thread ? thread->tid : 0;
-    gate->depth = 1;
+    ++gate->depth;
     thread_gate_acquired(thread);
     return 0;
 }
 
 int kernel_gate_enter(KernelGate *gate) {
-    if (!gate || kernel_gate_init(gate) < 0) return ERR_INVALID;
     for (;;) {
-        Thread *thread = thread_current_or_null();
-        if (thread && thread->kill_pending && !thread->cancel_defer_depth) return ERR_INTERRUPTED;
         const int result = kernel_gate_try_enter(gate);
         if (result != ERR_BUSY) return result;
         if (!thread_wait_allowed()) return ERR_BUSY;
