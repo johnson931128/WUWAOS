@@ -88,8 +88,7 @@ static int offline;
 static uint32_t transaction_depth;
 static uint32_t transaction_count;
 static int transaction_error;
-static uint32_t transaction_target_storage[FS_JOURNAL_CAPACITY];
-#define transaction_targets transaction_target_storage
+static uint32_t transaction_targets[FS_JOURNAL_CAPACITY];
 static uint8_t *transaction_payload;
 static KernelGate filesystem_gate;
 
@@ -311,31 +310,29 @@ static int write_sector(uint32_t sector, const void *buffer) {
     return 0;
 }
 
-static int bitmap_get(uint32_t sector, uint32_t bit) {
+static int bitmap_load(uint32_t sector, uint32_t bit, uint8_t *bytes, uint32_t *lba) {
     if ((sector == superblock.inode_bitmap_sector && bit >= superblock.inode_count) ||
         (sector == superblock.block_bitmap_sector && bit >= superblock.sector_count) ||
         (sector != superblock.inode_bitmap_sector && sector != superblock.block_bitmap_sector)) return -1;
+    *lba = sector + bit / (FS_SECTOR_SIZE * 8U);
+    return read_sector(*lba, bytes);
+}
+
+static int bitmap_get(uint32_t sector, uint32_t bit) {
     uint8_t bytes[FS_SECTOR_SIZE];
-    const uint32_t bitmap_sector = sector + bit / (FS_SECTOR_SIZE * 8U);
-    if (read_sector(bitmap_sector, bytes) < 0) {
-        return -1;
-    }
+    uint32_t lba;
+    if (bitmap_load(sector, bit, bytes, &lba) < 0) return -1;
     return (bytes[(bit / 8U) % FS_SECTOR_SIZE] >> (bit % 8U)) & 1U;
 }
 
 static int bitmap_set(uint32_t sector, uint32_t bit, int value) {
-    if ((sector == superblock.inode_bitmap_sector && bit >= superblock.inode_count) ||
-        (sector == superblock.block_bitmap_sector && bit >= superblock.sector_count) ||
-        (sector != superblock.inode_bitmap_sector && sector != superblock.block_bitmap_sector)) return -1;
     uint8_t bytes[FS_SECTOR_SIZE];
-    const uint32_t bitmap_sector = sector + bit / (FS_SECTOR_SIZE * 8U);
-    if (read_sector(bitmap_sector, bytes) < 0) {
-        return -1;
-    }
+    uint32_t lba;
+    if (bitmap_load(sector, bit, bytes, &lba) < 0) return -1;
     const uint32_t offset = (bit / 8U) % FS_SECTOR_SIZE;
     const uint8_t mask = (uint8_t)(1U << (bit % 8U));
     bytes[offset] = value ? (uint8_t)(bytes[offset] | mask) : (uint8_t)(bytes[offset] & (uint8_t)~mask);
-    return write_sector(bitmap_sector, bytes);
+    return write_sector(lba, bytes);
 }
 
 static int inode_read(uint32_t number, Inode *inode) {
@@ -495,24 +492,37 @@ static int dir_entry_write(Inode *directory, uint32_t index, const DirectoryEntr
         if (write_sector(sector, data) < 0) return -1;
         copied += amount;
     }
-    directory->size = (index + 1U) * (uint32_t)sizeof(*entry);
+    /* Overwriting an existing slot must preserve all later directory entries. */
+    const uint32_t end = byte + (uint32_t)sizeof(*entry);
+    if (end > directory->size) directory->size = end;
     return 0;
 }
 
-static int dir_find(const Inode *directory, const char *name, uint32_t *inode_number) {
-    if (directory->type != FS_TYPE_DIRECTORY) return -2;
+/* Distinguish a missing entry from an I/O error before destructive operations. */
+static int directory_find_entry(const Inode *directory, const char *name,
+                                uint32_t *index, DirectoryEntry *result) {
+    if (directory->type != FS_TYPE_DIRECTORY) return -20;
     const uint32_t count = directory->size / (uint32_t)sizeof(DirectoryEntry);
     for (uint32_t i = 0; i < count; ++i) {
         DirectoryEntry entry;
-        if (dir_entry_read(directory, i, &entry) < 0) return ERR_IO;
-        uint32_t at = 0;
-        while (at < FS_NAME_SIZE && entry.name[at] == name[at] && name[at] != 0) ++at;
-        if (at < FS_NAME_SIZE && entry.name[at] == 0 && name[at] == 0) {
-            *inode_number = entry.inode;
+        if (dir_entry_read(directory, i, &entry) < 0) return -5;
+        size_t j = 0;
+        while (j < FS_NAME_SIZE && entry.name[j] == name[j] && name[j]) ++j;
+        if (j < FS_NAME_SIZE && entry.name[j] == 0 && name[j] == 0) {
+            if (index) *index = i;
+            *result = entry;
             return 0;
         }
     }
     return -2;
+}
+
+static int dir_find(const Inode *directory, const char *name, uint32_t *inode_number) {
+    if (directory->type != FS_TYPE_DIRECTORY) return -2;
+    DirectoryEntry entry;
+    const int error = directory_find_entry(directory, name, 0, &entry);
+    if (error == 0) *inode_number = entry.inode;
+    return error;
 }
 
 static int path_lookup(const char *path, uint32_t *number) {
@@ -974,25 +984,6 @@ static int inode_free_blocks(Inode *inode) {
     return 0;
 }
 
-/* Distinguish a missing entry from an I/O error before destructive operations. */
-static int directory_find_entry(const Inode *directory, const char *name,
-                                uint32_t *index, DirectoryEntry *result) {
-    if (directory->type != FS_TYPE_DIRECTORY) return -20;
-    const uint32_t count = directory->size / (uint32_t)sizeof(DirectoryEntry);
-    for (uint32_t i = 0; i < count; ++i) {
-        DirectoryEntry entry;
-        if (dir_entry_read(directory, i, &entry) < 0) return -5;
-        size_t j = 0;
-        while (j < FS_NAME_SIZE && entry.name[j] == name[j] && name[j]) ++j;
-        if (j < FS_NAME_SIZE && entry.name[j] == 0 && name[j] == 0) {
-            *index = i;
-            *result = entry;
-            return 0;
-        }
-    }
-    return -2;
-}
-
 static int special_name(const char *name) {
     return name[0] == '.' && (name[1] == 0 || (name[1] == '.' && name[2] == 0));
 }
@@ -1093,6 +1084,18 @@ long fs_mknod(const char *path, unsigned device) {
     return fs_scope_finish(error < 0 ? error : result);
 }
 
+static int directory_remove_entry(uint32_t number, Inode *parent, uint32_t index) {
+    const uint32_t count = parent->size / (uint32_t)sizeof(DirectoryEntry);
+    if (index >= count) return ERR_IO;
+    if (index != count - 1U) {
+        DirectoryEntry last;
+        if (dir_entry_read(parent, count - 1U, &last) < 0 ||
+            dir_entry_write(parent, index, &last) < 0) return ERR_IO;
+    }
+    parent->size -= (uint32_t)sizeof(DirectoryEntry);
+    return inode_write(number, parent);
+}
+
 static long fs_remove_impl(const char *path) {
     if (!mounted) return -22;
     uint32_t parent_number, index;
@@ -1109,15 +1112,7 @@ static long fs_remove_impl(const char *path) {
     if (inode.type != FS_TYPE_FILE && inode.type != WUWA_FILE_DEVICE) return -21;
     if (!inode_links_enabled && io_inode_is_open(entry.inode)) return -16;
 
-    const uint32_t count = parent.size / (uint32_t)sizeof(DirectoryEntry);
-    const uint32_t new_size = parent.size - (uint32_t)sizeof(DirectoryEntry);
-    if (index != count - 1) {
-        DirectoryEntry last;
-        if (dir_entry_read(&parent, count - 1, &last) < 0 ||
-            dir_entry_write(&parent, index, &last) < 0) return -5;
-    }
-    parent.size = new_size;
-    if (inode_write(parent_number, &parent) < 0) return -5;
+    if (directory_remove_entry(parent_number, &parent, index) < 0) return ERR_IO;
     return drop_name(entry.inode, &inode);
 }
 
@@ -1187,13 +1182,8 @@ static long fs_remove_tree_impl(const char *path) {
             if (dir_entry_read(&parent, j, &entry) < 0) return -5;
             if (entry.inode == nodes[count] && !special_name(entry.name)) { found = j; break; }
         }
-        if (found == entries) return -5;
-        if (found != entries - 1) {
-            DirectoryEntry last;
-            if (dir_entry_read(&parent, entries - 1, &last) < 0 || dir_entry_write(&parent, found, &last) < 0) return -5;
-        }
-        parent.size -= (uint32_t)sizeof(DirectoryEntry);
-        if (inode_write(parents[count], &parent) < 0 || inode_release(nodes[count], &inode) < 0) return -5;
+        if (directory_remove_entry(parents[count], &parent, found) < 0 ||
+            inode_release(nodes[count], &inode) < 0) return ERR_IO;
     }
     return 0;
 }
@@ -1309,13 +1299,11 @@ static long fs_replace_impl(const char *path, const void *buffer, size_t length)
 
     if (exists) {
         const uint32_t old_number = entry.inode;
-        const uint32_t parent_size = parent.size;
         entry.inode = (uint32_t)allocated;
         if (dir_entry_write(&parent, index, &entry) < 0) {
             error = transaction_error ? transaction_error : ERR_IO;
             goto replace_abort;
         }
-        parent.size = parent_size;
         if (inode_write(parent_number, &parent) < 0) {
             error = transaction_error ? transaction_error : ERR_IO;
             goto replace_abort;
@@ -1335,19 +1323,13 @@ replace_abort:
     return error;
 }
 
-static long fs_size_impl(const char *path) {
-    uint32_t number;
-    int error = path_lookup(path, &number);
-    if (error < 0) return error;
+static long fs_inode_size_impl(uint32_t number) {
     Inode inode;
     if (inode_read(number, &inode) < 0) return -5;
     return inode.type == FS_TYPE_FILE ? (long)inode.size : -21;
 }
 
-static long fs_read_impl(const char *path, size_t offset, void *buffer, size_t length) {
-    uint32_t number;
-    const int found = path_lookup(path, &number);
-    if (found < 0) return found;
+static long fs_read_inode_impl(uint32_t number, size_t offset, void *buffer, size_t length) {
     Inode inode;
     if (inode_read(number, &inode) < 0) return -5;
     if (inode.type != FS_TYPE_FILE) return -21;
@@ -1358,7 +1340,8 @@ static long fs_read_impl(const char *path, size_t offset, void *buffer, size_t l
         const size_t position = offset + copied;
         uint32_t sector;
         uint8_t data[FS_SECTOR_SIZE];
-        if (inode_block(&inode, (uint32_t)(position / FS_SECTOR_SIZE), 0, &sector) < 0 || sector == 0 || read_sector(sector, data) < 0) return -5;
+        if (inode_block(&inode, (uint32_t)(position / FS_SECTOR_SIZE), 0, &sector) < 0 ||
+            sector == 0 || read_sector(sector, data) < 0) return -5;
         const size_t in_sector = position % FS_SECTOR_SIZE;
         size_t amount = FS_SECTOR_SIZE - in_sector;
         if (amount > length - copied) amount = length - copied;
@@ -1366,6 +1349,18 @@ static long fs_read_impl(const char *path, size_t offset, void *buffer, size_t l
         copied += amount;
     }
     return (long)copied;
+}
+
+static long fs_size_impl(const char *path) {
+    uint32_t number;
+    const int error = path_lookup(path, &number);
+    return error < 0 ? error : fs_inode_size_impl(number);
+}
+
+static long fs_read_impl(const char *path, size_t offset, void *buffer, size_t length) {
+    uint32_t number;
+    const int error = path_lookup(path, &number);
+    return error < 0 ? error : fs_read_inode_impl(number, offset, buffer, length);
 }
 
 static long fs_write_impl(const char *path, const void *buffer, size_t length) {
@@ -1416,34 +1411,6 @@ static long fs_open_inode_impl(const char *path, int create, uint32_t *number, u
     *number = inode_number;
     *type = inode.type;
     return 0;
-}
-
-static long fs_inode_size_impl(uint32_t number) {
-    Inode inode;
-    if (inode_read(number, &inode) < 0) return -5;
-    return inode.type == FS_TYPE_FILE ? (long)inode.size : -21;
-}
-
-static long fs_read_inode_impl(uint32_t number, size_t offset, void *buffer, size_t length) {
-    Inode inode;
-    if (inode_read(number, &inode) < 0) return -5;
-    if (inode.type != FS_TYPE_FILE) return -21;
-    if (offset >= inode.size) return 0;
-    if (length > inode.size - offset) length = inode.size - offset;
-    size_t copied = 0;
-    while (copied < length) {
-        const size_t position = offset + copied;
-        uint32_t sector;
-        uint8_t data[FS_SECTOR_SIZE];
-        if (inode_block(&inode, (uint32_t)(position / FS_SECTOR_SIZE), 0, &sector) < 0 ||
-            sector == 0 || read_sector(sector, data) < 0) return -5;
-        const size_t in_sector = position % FS_SECTOR_SIZE;
-        size_t amount = FS_SECTOR_SIZE - in_sector;
-        if (amount > length - copied) amount = length - copied;
-        for (size_t i = 0; i < amount; ++i) ((uint8_t *)buffer)[copied + i] = data[in_sector + i];
-        copied += amount;
-    }
-    return (long)copied;
 }
 
 static long fs_write_inode_impl(uint32_t number, size_t offset, const void *buffer, size_t length) {

@@ -263,36 +263,28 @@ static int file_read(const Inode *ino, uint32_t data_start, uint32_t sectors,
   }
   return 0;
 }
-static int find_kernel(uint32_t itable, uint32_t data_start, uint32_t sectors,
-                       Inode *result) {
-  Inode dir;
-  if (read_inode(0, &dir, itable) < 0 || dir.type != 1)
+static int lookup_child(const Inode *dir, const char *name, uint32_t itable,
+                        uint32_t data_start, uint32_t sectors, Inode *result) {
+  if (dir->type != 1)
     return -1;
-  uint32_t boot = UINT32_MAX;
-  for (uint32_t off = 0; off + sizeof(Dirent) <= dir.size; off += sizeof(Dirent)) {
+  for (uint32_t off = 0; off + sizeof(Dirent) <= dir->size; off += sizeof(Dirent)) {
     Dirent de;
-    if (file_read(&dir, data_start, sectors, off, &de, sizeof(de)) < 0)
+    if (file_read(dir, data_start, sectors, off, &de, sizeof(de)) < 0)
       return -1;
-    if (field_eq(de.name, sizeof(de.name), "boot")) {
-      boot = de.inode;
-      break;
-    }
-  }
-  if (boot >= WUFS_INODES)
-    return -1;
-  if (read_inode(boot, &dir, itable) < 0 || dir.type != 1)
-    return -1;
-  for (uint32_t off = 0; off + sizeof(Dirent) <= dir.size; off += sizeof(Dirent)) {
-    Dirent de;
-    if (file_read(&dir, data_start, sectors, off, &de, sizeof(de)) < 0)
-      return -1;
-    if (field_eq(de.name, sizeof(de.name), "kernel.elf")) {
-      if (read_inode(de.inode, result, itable) < 0)
-        return -1;
-      return result->type == 2 ? 0 : -1;
-    }
+    if (field_eq(de.name, sizeof(de.name), name))
+      return read_inode(de.inode, result, itable);
   }
   return -1;
+}
+
+static int find_kernel(uint32_t itable, uint32_t data_start, uint32_t sectors,
+                       Inode *result) {
+  Inode root, boot;
+  if (read_inode(0, &root, itable) < 0 ||
+      lookup_child(&root, "boot", itable, data_start, sectors, &boot) < 0 ||
+      lookup_child(&boot, "kernel.elf", itable, data_start, sectors, result) < 0)
+    return -1;
+  return result->type == 2 ? 0 : -1;
 }
 
 static int load_elf(const Inode *ino, uint32_t data_start, uint32_t sectors,
