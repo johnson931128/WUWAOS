@@ -3,12 +3,10 @@
 
 from pathlib import Path
 import re
-import shutil
 import subprocess
 import tempfile
 
-from test_kernel_cli import tool
-from test_thread_stage_a import Guest, ROOT
+from qemu_guest import Guest, ROOT, require_qemu, run_host_tool
 
 PROBE = ROOT / 'build/cow_probe.elf'
 KERNEL = ROOT / 'build/kernel.elf'
@@ -21,9 +19,9 @@ def build():
 
 def images(folder, label, slots=4095):
     disk, swap = (folder / f'{label}-{name}.img' for name in ('disk', 'swap'))
-    tool('make_disk.py', '--image', disk, '--kernel', ROOT / 'build/kernel-disk.elf',
+    run_host_tool('make_disk.py', '--image', disk, '--kernel', ROOT / 'build/kernel-disk.elf',
          '--install', PROBE, '/bin/cow.elf')
-    tool('make_swap.py', '--image', swap, '--slots', slots)
+    run_host_tool('make_swap.py', '--image', swap, '--slots', slots)
     return disk, swap
 
 
@@ -97,9 +95,7 @@ def run_case(qemu, folder, case, harts=1, slots=4095, readonly=False):
 
 
 def main():
-    qemu = shutil.which('qemu-system-riscv64')
-    if not qemu:
-        raise RuntimeError('qemu-system-riscv64 is required')
+    qemu = require_qemu()
     build()
     folder = Path(tempfile.mkdtemp(prefix='cow-regression-', dir=ROOT / 'build'))
     print(f'COW logs: {folder}', flush=True)

@@ -8,8 +8,8 @@ import subprocess
 import sys
 import tempfile
 
-ROOT = Path(__file__).resolve().parent.parent
-PORTABLE = ROOT / 'build/portable/msys64'
+from qemu_guest import PORTABLE, ROOT, run_host_tool
+
 IMAGE_SIZE = 16 * 1024 * 1024
 SECTOR_SIZE = 512
 MAGIC = b'WUFS0002'
@@ -19,11 +19,6 @@ EXPECTED = {
     'damaged': '[fs] Unknown or damaged filesystem on nonblank disk; refusing format',
     'tail': '[fs] Unknown or damaged filesystem on nonblank disk; refusing format',
 }
-
-
-def run_host_tool(name, *arguments):
-    subprocess.run([sys.executable, '-B', str(ROOT / 'tools' / name), *map(str, arguments)],
-                   cwd=ROOT, check=True)
 
 
 def digest(image):

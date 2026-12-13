@@ -4,12 +4,10 @@
 import argparse
 from pathlib import Path
 import re
-import shutil
 import subprocess
-import sys
 import tempfile
 
-from test_thread_stage_a import Guest, ROOT
+from qemu_guest import Guest, ROOT, require_qemu, run_host_tool
 
 LOCK_RE = re.compile(r'Kernel lock: acquires=(\d+) contentions=(\d+) wait_us=(\d+)')
 RESULT_RE = re.compile(
@@ -24,22 +22,13 @@ def parse_lock_stats(text):
     return tuple(map(int, match.groups()))
 
 
-def tool(name, *arguments):
-    subprocess.run(
-        [sys.executable, '-B', str(ROOT / 'tools' / name), *map(str, arguments)],
-        check=True,
-    )
-
-
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--iters', type=int, default=20000, help='getpid() calls per worker thread')
     parser.add_argument('--harts', type=int, nargs='+', default=[1, 2, 3, 4], help='hart counts to test')
     args = parser.parse_args()
 
-    qemu = shutil.which('qemu-system-riscv64')
-    if not qemu:
-        raise RuntimeError('qemu-system-riscv64 is required')
+    qemu = require_qemu()
 
     targets = ['all', 'build/kernel-disk.elf', 'build/boot-flash.img', 'build/bkl_bench_probe.elf']
     subprocess.run(['make', '-j4', *targets], cwd=ROOT, check=True)
@@ -47,14 +36,14 @@ def main():
     folder = Path(tempfile.mkdtemp(prefix='bkl-bench-', dir=ROOT / 'build'))
     disk = folder / 'disk.img'
     swap = folder / 'swap.img'
-    tool(
+    run_host_tool(
         'make_disk.py',
         '--wufs3',
         '--image', disk,
         '--kernel', ROOT / 'build/kernel-disk.elf',
         '--install', ROOT / 'build/bkl_bench_probe.elf', '/bin/bkl-bench.elf',
     )
-    tool('make_swap.py', '--image', swap)
+    run_host_tool('make_swap.py', '--image', swap)
 
     print(f'Benchmark logs: {folder}', flush=True)
     print(

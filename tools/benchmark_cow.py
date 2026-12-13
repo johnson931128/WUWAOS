@@ -11,7 +11,7 @@ import subprocess
 import tempfile
 
 from test_cow import KERNEL, build, counters, images
-from test_thread_stage_a import Guest, ROOT
+from qemu_guest import Guest, ROOT
 
 BASELINE = '74fe07e84dc190edf73e78066c4c23522952d636'
 WORKLOADS = {'r': 'read', 'e': 'exec', 's': 'write-one', 'a': 'write-all'}

@@ -4,23 +4,16 @@
 import hashlib
 from pathlib import Path
 import re
-import shutil
 import struct
 import subprocess
-import sys
 import tempfile
 import zlib
 
 from make_disk import DIRECT, INDIRECT, SECTOR, WufsImage
-from test_thread_stage_a import Guest, ROOT
+from qemu_guest import Guest, ROOT, require_qemu, run_host_tool
 
 
 FAN_LIMIT = 32 * 1024
-
-
-def tool(name, *arguments):
-    subprocess.run([sys.executable, '-B', str(ROOT / 'tools' / name), *map(str, arguments)], check=True)
-
 
 
 def check_wufs(qemu, folder, disk, swap):
@@ -210,9 +203,7 @@ def check_harts(qemu, folder, disk, swap):
 
 
 def main():
-    qemu = shutil.which('qemu-system-riscv64')
-    if not qemu:
-        raise RuntimeError('qemu-system-riscv64 is required')
+    qemu = require_qemu()
     targets = ['all', 'build/kernel-disk.elf', 'build/boot-flash.img', 'build/exec_fd_probe.elf',
                'build/wufs_links_probe.elf', 'build/smp_probe.elf', 'build/thread-stage-a-probe.elf']
     subprocess.run(['make', '-j4', *targets], cwd=ROOT, check=True)
@@ -231,11 +222,11 @@ def main():
     for source, target in [('exec_fd_probe', 'exec-fd'), ('wufs_links_probe', 'wufs'),
                            ('smp_probe', 'smp'), ('thread-stage-a-probe', 'stage-a')]:
         install += ['--install', ROOT / f'build/{source}.elf', f'/bin/{target}.elf']
-    tool('make_disk.py', '--image', original, '--kernel', ROOT / 'build/kernel-disk.elf', *install)
+    run_host_tool('make_disk.py', '--image', original, '--kernel', ROOT / 'build/kernel-disk.elf', *install)
     digest = hashlib.sha256(original.read_bytes()).digest()
-    tool('make_disk.py', '--image', disk, '--upgrade-from', original)
+    run_host_tool('make_disk.py', '--image', disk, '--upgrade-from', original)
     assert hashlib.sha256(original.read_bytes()).digest() == digest
-    tool('make_swap.py', '--image', swap)
+    run_host_tool('make_swap.py', '--image', swap)
     check_wufs(qemu, folder, disk, swap)
     check_replay(qemu, folder, disk, swap)
     check_fan(qemu, folder, disk, swap, draft_data)
