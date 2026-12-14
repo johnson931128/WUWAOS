@@ -5,12 +5,13 @@
 
 #define SCHEDULER_QUANTUM_MS 50UL
 
-/* Runtime callers hold the shared kernel lock with SIE clear.
+/* Except scheduler_balance_idle, runtime callers hold the shared kernel lock with SIE clear.
    process.c owns state transitions; enqueue requires THREAD_READY. */
 void scheduler_init(void);
 void scheduler_enqueue(Thread *thread);
 void scheduler_remove(Thread *thread);
-Thread *scheduler_next(void);
+void scheduler_balance_idle(unsigned self);
+Thread *scheduler_next(unsigned self);
 size_t scheduler_ready_count(void);
 void scheduler_print_ready(void);
 

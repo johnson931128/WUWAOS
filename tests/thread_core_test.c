@@ -13,6 +13,8 @@
     fprintf(stderr, "FAIL line %d: %s\n", __LINE__, #test); exit(1); \
 } } while (0)
 
+static unsigned long online = 1;
+unsigned long hart_online_mask(void) { return online; }
 static unsigned guards, notifications, waits;
 static void (*on_wait)(void);
 static Thread *owner, *waiter;
@@ -87,15 +89,33 @@ int main(void) {
     scheduler_init(); owner->state = waiter->state = THREAD_READY;
     scheduler_enqueue(owner); scheduler_enqueue(waiter); scheduler_enqueue(owner);
     CHECK(scheduler_ready_count() == 2);
-    CHECK(scheduler_next() == owner && !owner->ready_queued);
+    CHECK(scheduler_next(0) == owner && !owner->ready_queued);
     scheduler_enqueue(owner);
-    CHECK(scheduler_next() == waiter && scheduler_next() == owner);
-    CHECK(!scheduler_next() && !scheduler_ready_count());
+    CHECK(scheduler_next(0) == waiter && scheduler_next(0) == owner);
+    CHECK(!scheduler_next(0) && !scheduler_ready_count());
     scheduler_enqueue(owner); scheduler_enqueue(waiter); scheduler_remove(owner);
-    CHECK(scheduler_next() == waiter && !scheduler_ready_count());
+    CHECK(scheduler_next(0) == waiter && !scheduler_ready_count());
     scheduler_enqueue(owner); scheduler_remove(owner);
-    CHECK(!scheduler_next() && !owner->ready_queued);
+    CHECK(!scheduler_next(0) && !owner->ready_queued);
     puts("PASS: TCB Ready queue FIFO, duplicate enqueue, rotation and removal");
+
+    online = 5; /* Sparse IDs: 0 and 2. */
+    scheduler_init();
+    scheduler_enqueue(owner); scheduler_enqueue(waiter);
+    CHECK(scheduler_next(0) == waiter && scheduler_next(2) == owner);
+    owner->dispatches = waiter->dispatches = 1;
+    owner->last_hart = waiter->last_hart = 2;
+    scheduler_enqueue(owner); scheduler_enqueue(waiter);
+    scheduler_balance_idle(0);
+    CHECK(scheduler_ready_count() == 2 && owner->ready_queued);
+    CHECK(scheduler_next(2) == waiter && scheduler_next(0) == owner);
+    scheduler_enqueue(owner); scheduler_enqueue(waiter);
+    scheduler_balance_idle(0);
+    scheduler_remove(owner);
+    CHECK(scheduler_next(0) == waiter && !scheduler_ready_count());
+    online = 1;
+    scheduler_init();
+    puts("PASS: sparse harts, affinity, idle migration, removal and singleton steal");
 
     Thread *extra[THREAD_EXTRA_STACK_SLOTS];
     for (unsigned i = 0; i < THREAD_EXTRA_STACK_SLOTS; ++i) {
@@ -112,7 +132,7 @@ int main(void) {
     scheduler_enqueue(extra[0]); scheduler_enqueue(waiter);
     scheduler_remove(extra[0]); scheduler_remove(waiter);
     scheduler_enqueue(extra[0]);
-    CHECK(scheduler_next() == owner && scheduler_next() == extra[0] && !scheduler_ready_count());
+    CHECK(scheduler_next(0) == owner && scheduler_next(0) == extra[0] && !scheduler_ready_count());
     extra[0]->state = THREAD_NEW;
     for (unsigned i = 0; i < THREAD_EXTRA_STACK_SLOTS; ++i) thread_release(extra[i]);
     puts("PASS: stack slot exhaustion, zombie retention, reuse and middle/tail removal");

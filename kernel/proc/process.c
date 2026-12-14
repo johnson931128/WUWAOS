@@ -1294,7 +1294,7 @@ static _Noreturn void scheduler_loop(void) {
             if (processes[i].state == PROCESS_ZOMBIE && processes[i].parent_pid == 0)
                 (void)reap(&processes[i], 0);
         }
-        Thread *next = scheduler_next();
+        Thread *next = scheduler_next(hart_id());
         if (next) {
             thread_set_current(next);
             thread_transition(next, THREAD_RUNNING, "schedule");
@@ -1311,6 +1311,7 @@ static _Noreturn void scheduler_loop(void) {
             timer_start_deadline(thread_event_deadline(clock_ticks() + clock_ms_ticks(2)));
             kernel_lock_release();
             __asm__ volatile("wfi" : : : "memory");
+            scheduler_balance_idle(hart_id());
             kernel_lock_acquire();
             timer_stop();
             continue;

@@ -182,7 +182,7 @@ def check_pipeline_reuse(guest):
 
 
 def check_harts(qemu, folder, disk, swap):
-    for harts in (2, 3):
+    for harts in (2, 3, 4):
         for flash in (False, True):
             label = f'{"flash" if flash else "direct"}-{harts}'
             guest = Guest(qemu, folder, disk, swap, label, flash=flash, harts=harts)
@@ -193,6 +193,8 @@ def check_harts(qemu, folder, disk, swap):
                     guest.shell('run /bin/stage-a.elf', 'PASS: THREAD STAGE A')
                 guest.shell('echo smp-ok | cat', 'smp-ok')
                 stats = guest.shell('ps', 'Free TCB slots: 31')
+                for hart in range(harts):
+                    assert f'hart={hart} steals=' in stats, stats
                 assert re.search(r'kernel_preemptions=[1-9]', stats), stats
                 if harts == 3 and flash:
                     check_pipeline_reuse(guest)
