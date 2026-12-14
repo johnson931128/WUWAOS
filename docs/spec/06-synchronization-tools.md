@@ -6,6 +6,47 @@
 既然知道不能讓多條執行緒同時踩進臨界區，我們該如何打造「互斥鎖（Mutex）」與「號誌（Semaphore）」？更棘手的是：如果搶不到鎖就一直在 `while (locked);` 裡空轉（Spinlock），在單核心或長 I/O 情境下會白白燒光整個時間片。作業系統必須把同步工具和排程器結合，讓搶不到資源的執行緒**主動讓出 CPU 進入等待佇列**。
 </div>
 
+## 為什麼加了兩次，結果卻是 1？ {#lost-update}
+
+假設記憶體中的 `count` 初值為 0，兩個 Hart 的 `a0` 都指向它。把一次加一拆成三條 RISC-V 指令，關鍵在於 **兩個 Hart 各有自己的 `t0`，卻共用同一個記憶體位置**。
+
+| 步驟 | Hart 0 | Hart 1 | 記憶體中的 count |
+| --- | --- | --- | --- |
+| 1 | `lw t0, 0(a0)` 讀到 0 | — | 0 |
+| 2 | — | `lw t0, 0(a0)` 也讀到 0 | 0 |
+| 3 | `addi t0, t0, 1` 得到 1 | `addi t0, t0, 1` 得到 1 | 0 |
+| 4 | `sw t0, 0(a0)` 寫入 1 | — | 1 |
+| 5 | — | `sw t0, 0(a0)` 再寫入 1 | 1 |
+
+`sw` 只負責把暫存器的值寫回。即使 Hart 0 已經寫入 1，Hart 1 的 `t0` 仍然是 1。這叫做**遺失更新（lost update）**。若把第二次讀取移到第一次寫回之後，第二個 Hart 就能讀到 1，最後得到 2。
+
+這是指定指令順序的推演。C 程式若讓多條執行緒無同步地修改同一個普通整數，會構成資料競爭，行為未定義。獨立計數器可用原子加法。若要同時更新佇列與執行緒狀態，就得讓整組操作互斥，單獨鎖住最後一次寫入仍會遺失更新。
+
+## 四個 Hart 為什麼會排隊？ {#bkl}
+
+[四個 Hart](./04-scheduling.md#多個-hart-怎麼分工) 可以同時跑使用者程式。當其中一個從 U-mode 透過 `ecall` 進入核心，[trap.S](https://github.com/johnson931128/WUWAOS/blob/5e8baca/arch/riscv/trap.S#L60-L81) 會先取得全域自旋鎖（Big Kernel Lock，BKL），才呼叫 `trap_handler`。返回 U-mode 前會釋放鎖。
+
+```mermaid
+---
+config:
+  flowchart:
+    useMaxWidth: false
+    nodeSpacing: 16
+    padding: 8
+---
+flowchart TB
+  A["Hart 0"] -->|取得| L["Big Kernel Lock"]
+  B["Hart 1"] -.->|自旋| L
+  C["Hart 2"] -.->|自旋| L
+  D["Hart 3"] -.->|自旋| L
+  L --> E["Hart 0 執行受保護的核心程式"]
+  E --> F["釋放鎖，等待者重新競爭"]
+```
+
+假設 Hart 0 正在修改就緒佇列，Hart 1 只想呼叫 `getpid()` 查自己的 PID。雖然兩件事操作的資料不同，Hart 1 還沒進到系統呼叫分派就得等。這就是大鎖的代價。圖中等待者仍在執行檢查鎖的指令，沒有被放入睡眠佇列。
+
+三輪 QEMU 測試中，四個 Hart 的鎖競爭率中位數達 **89.7%**，每秒完成的 `getpid()` 從單 Hart 的 **36,431** 降至 **27,036**。競爭率表示第一次取鎖失敗的比例，無法直接換算成 CPU 空轉時間。[Spec 36](../SPEC-36-smp-bkl.md) 列出測試條件與拆鎖順序。
+
 ## 恐龍書核心理論：Mutex Lock vs. Semaphore
 
 恐龍書第 6 章把高階同步原語分成兩大主力：
@@ -42,7 +83,7 @@ typedef struct KernelGate {
 <div class="tb-box wuwaos">
 <span class="tb-label">兩層核心鎖的分工對照</span>
 
-- **共享核心鎖（Spin / Big Kernel Lock）**：序列化極短暫的核心記憶體結構更新（如修改 Ready Queue、檢查事件序號），持有期間絕不睡眠。
+- **共享核心鎖（Spin / Big Kernel Lock）**：序列化受保護的核心操作（如修改 Ready Queue、檢查事件序號），持有期間絕不睡眠。
 - **KernelGate**：保護跨越磁碟 I/O、Swap 或檔案交易等「可能睡眠」的長操作邊界，持有期間允許執行緒讓出 CPU。
 - **親手試試**：在 WUWAOS Shell 執行 `demo sync`，可以直接觀察使用者態 Mutex 與 Semaphore 的實際交錯與等待行為。
 </div>

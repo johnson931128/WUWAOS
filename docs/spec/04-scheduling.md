@@ -94,6 +94,40 @@ A 的 6 ms 是第 4 到第 10 ms 排在 B 和 C 後面。這題沒有 I/O 阻塞
 
 ## 多個 Hart 怎麼分工
 
+**Hart（hardware thread）是 RISC-V 能獨立執行指令的硬體執行緒。** 每個 Hart 有各自的程式計數器（PC）和暫存器。OS 排程的 Thread 則是一份可以暫停、保存、再接著執行的工作。即使只有一個 Hart，系統也能建立許多 Thread。
+
+假設 A、B 都要做運算。單一 Hart 可以先跑 A，時間片到就保存 A 的進度，換 B 跑。兩份工作在同一段時間內都有進展，稱為**並行（concurrency）**。若有兩個 Hart，A 和 B 就有機會在同一瞬間各執行一條指令，這是**平行（parallelism）**。
+
+QEMU 的 `-smp 4` 讓 WUWAOS 看見四個 Hart。圖中每一欄的 current 指向該 Hart 當下執行的 Thread，排程器也有自己的堆疊。沿著箭頭往下看，四個 Hart 最後都會碰到同一份核心資料。
+
+```mermaid
+---
+config:
+  flowchart:
+    useMaxWidth: false
+    nodeSpacing: 16
+    padding: 8
+---
+flowchart TB
+  subgraph H["RISC-V · 4 Harts"]
+    H0["Hart 0"]
+    H1["Hart 1"]
+    H2["Hart 2"]
+    H3["Hart 3"]
+  end
+  H0 --> S0["current 0<br/>排程堆疊 0"]
+  H1 --> S1["current 1<br/>排程堆疊 1"]
+  H2 --> S2["current 2<br/>排程堆疊 2"]
+  H3 --> S3["current 3<br/>排程堆疊 3"]
+  S0 & S1 & S2 & S3 --> K["共享核心"]
+  K --> R["就緒佇列"]
+  K --> P["行程與執行緒表"]
+  K --> M["記憶體管理"]
+  K --> F["檔案系統"]
+```
+
+假設就緒佇列只剩 A。若兩個 Hart 同時讀到隊首是 A，接著各自把 A 設為 current，同一份執行緒狀態就可能被使用兩次。因此，**選出 A、移出佇列、標記為執行中**這一連串動作必須受到保護。第 6 章用[兩次加一只得到 1](./06-synchronization-tools.md#lost-update) 說明競爭怎麼發生。
+
 <div class="tb-box wuwaos">
 <span class="tb-label">WUWAOS 多核心（SMP）實作對照</span>
 
