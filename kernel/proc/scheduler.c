@@ -13,6 +13,12 @@ typedef struct {
 static ReadyQueue queues[HART_LIMIT];
 static unsigned placement;
 
+static int try_lock(ReadyQueue *q) {
+    unsigned expected = 0;
+    return __atomic_compare_exchange_n(&q->locked, &expected, 1U, 0,
+                                       __ATOMIC_ACQUIRE, __ATOMIC_RELAXED);
+}
+
 static void lock(ReadyQueue *q) {
     while (__atomic_exchange_n(&q->locked, 1U, __ATOMIC_ACQUIRE))
         while (__atomic_load_n(&q->locked, __ATOMIC_RELAXED)) {}
@@ -87,8 +93,13 @@ void scheduler_balance_idle(unsigned self) {
         ReadyQueue *local = &queues[self], *remote = &queues[src];
         ReadyQueue *first = self < src ? local : remote;
         ReadyQueue *second = self < src ? remote : local;
-        lock(first);
-        lock(second);
+        /* Balancing is optional. Do not spin behind a busy peer while
+         * holding a queue needed by dispatch or a global snapshot. */
+        if (!try_lock(first)) continue;
+        if (!try_lock(second)) {
+            unlock(first);
+            continue;
+        }
         if (!local->head && remote->count > 1) {
             Thread *t = remote->head;
             unlink_ready(remote, 0, t);

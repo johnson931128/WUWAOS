@@ -38,6 +38,12 @@ HOST_CFLAGS := -std=c11 -O0 -g -Wall -Wextra -Werror -I. -Iinclude
 .PHONY: test-host test-kmutex test-thread-core test-virtio test-wufs
 test-host: test-thread-core test-kmutex test-virtio test-wufs
 
+# Optional POSIX host stress test. Keep Windows host tests independent of pthreads.
+.PHONY: test-scheduler-stress
+test-scheduler-stress: tests/scheduler_stress.c kernel/proc/scheduler.c | build
+	$(HOST_CC) $(HOST_CFLAGS) -O2 -pthread $^ -o build/scheduler-stress
+	./build/scheduler-stress
+
 # The standalone mutex prototype is compiled only by its host test.
 test-kmutex: tests/kmutex_test.c kernel/proc/kmutex.c | build
 	$(HOST_CC) $(HOST_CFLAGS) -DWUWAOS_KMUTEX_TEST $^ -o build/kmutex-host-test.exe
