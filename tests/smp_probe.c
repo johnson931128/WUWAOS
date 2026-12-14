@@ -34,7 +34,13 @@ long user_main(long unused) {
     long status = 1;
     CHECK(thread_join(tid, &status) == tid && status == 0 && maximum == 2);
     user_puts("PASS: concurrent threads in one address space\n");
-    for (unsigned i = 0; i < 300000; ++i) CHECK(getpid() > 0);
+    const long pid = getpid(), self = gettid();
+    CHECK(pid > 0 && self > 0 && self != tid);
+    for (unsigned i = 0; i < 300000; ++i) {
+        CHECK(getpid() == pid && gettid() == self);
+        /* Keep exercising the locked kernel preemption window as well. */
+        if (!(i % 4)) CHECK(is_console(0) >= 0);
+    }
     user_puts("PASS: syscall loop survived timer slices\n");
     return 0;
 }

@@ -27,6 +27,7 @@ _Static_assert(offsetof(TrapFrame, sstatus) == TF_SSTATUS, "sstatus offset");
 _Static_assert(offsetof(TrapFrame, scause) == TF_SCAUSE, "scause offset");
 _Static_assert(offsetof(TrapFrame, stval) == TF_STVAL, "stval offset");
 
+int trap_try_identity(TrapFrame *frame);
 void trap_init(void);
 void trap_preemption_point(void);
 uint64_t trap_kernel_preemptions(void);

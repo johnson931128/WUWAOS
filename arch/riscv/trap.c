@@ -1,4 +1,5 @@
 #include "arch/riscv/trap.h"
+#include "syscall_numbers.h"
 #include "kernel/io/console.h"
 #include "kernel/proc/process.h"
 #include "kernel/syscall/syscall.h"
@@ -26,6 +27,24 @@ void trap_preemption_point(void) {
 void trap_init(void) {
     __asm__ volatile("csrw stvec, %0\ncsrw sscratch, zero"
                      : : "r"((uintptr_t)trap_entry) : "memory");
+}
+
+/* U-mode trap only, SIE clear. This hart owns current until a switch.
+ * A running thread pins its PCB and both IDs until it acknowledges exit.
+ * Remote cancellation publishes kill_pending atomically. Pending interrupts
+ * and cancellation must pass through the regular locked trap boundary. */
+int trap_try_identity(TrapFrame *frame) {
+    if (frame->scause != USER_ECALL) return 0;
+    uint64_t nr = frame->registers[17];
+    if (nr != SYS_GETPID && nr != SYS_GETTID) return 0;
+    uintptr_t pending, enabled;
+    __asm__ volatile("csrr %0, sip" : "=r"(pending));
+    __asm__ volatile("csrr %0, sie" : "=r"(enabled));
+    Thread *t = thread_current();
+    if ((pending & enabled) || t->kill_pending) return 0;
+    frame->registers[10] = nr == SYS_GETPID ? t->process->pid : t->tid;
+    frame->sepc += 4;
+    return 1;
 }
 
 TrapFrame *trap_handler(TrapFrame *frame) {

@@ -37,7 +37,7 @@ typedef struct ThreadControlBlock {
     uintptr_t wait_status;
     KernelEventWait event_wait;
     unsigned kernel_call_active : 1;
-    unsigned kill_pending : 1;
+    _Atomic unsigned kill_pending; /* Also sampled by the unlocked identity path. */
     unsigned join_claimed : 1;
     long joiner_tid;
     long joining_tid;

@@ -62,6 +62,9 @@ trap_entry:
     bnez t0, 5f
     # The scheduler stores the current hart above the user trap frame.
     ld tp, TF_SIZE(sp)
+    mv a0, sp
+    call trap_try_identity
+    bnez a0, 6f   # No lock acquired: skip the paired release.
     call kernel_lock_acquire
 5:
     mv a0, sp
