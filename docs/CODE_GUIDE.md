@@ -209,7 +209,7 @@ trap_init 安裝 4-byte 對齊的 trap_entry，採 Direct mode（共同入口模
 CPU 更新原因／位置／模式並跳至入口，但不自動保存全部一般暫存器，也不會自動安排核心 stack。
 
 trap_entry 用 `csrrw sp, sscratch, sp` 交換堆疊。來自使用者時取得核心 stack；來自核心時 sscratch 原本為 0，交換後再換回，繼續使用原核心 stack。
-配置 288-byte TrapFrame，保存一般暫存器、原 sp、sepc／sstatus／scause／stval，清除 sscratch 後呼叫 trap_handler。
+配置 288-byte TrapFrame，保存一般暫存器、原 sp、sepc／sstatus／scause／stval，清除 sscratch。來自 U-mode 時先以 trap_try_identity 檢查 getpid／gettid，若能直接回傳，便跳過核心大鎖的取得與釋放。其餘 U-mode trap 先取得大鎖再呼叫 trap_handler。
 trap.h 的數字位移供組合語言使用，C 結構用相同布局；_Static_assert（編譯期布局契約）避免兩邊不一致，並非 runtime 測試。
 
 trap_handler 保存目前行程的 frame，僅在 SPP=0、scause=8 時分派使用者 ecall（環境呼叫指令）。ecall 固定 4 bytes，因此先將 sepc 加 4；其他例外不套用此位移。
@@ -319,9 +319,9 @@ process_table 先格式化各列，依最大資料長度調整欄寬，再輸出
 
 `ReadyQueue` 用 `Thread *head`、`Thread *tail` 和 `count` 記錄隊首、隊尾和長度。每個 TCB 都有自己的 `ready_next` 和 `ready_queued`，所以同一行程的兩條執行緒能分開排隊。
 
-`process.c` 的 `thread_transition` 負責狀態轉換。`scheduler_enqueue` 會略過已入列的執行緒，將其餘就緒執行緒接到隊尾。`scheduler_next` 取隊首，和指定移除的 `scheduler_remove` 共用 `unlink_ready`，同步更新鏈結、隊尾、入列旗標與長度。入列和取隊首都是 O(1)。指定移除需要找出前一個節點，最壞耗時 O(T)，T 為就緒執行緒數。
+每個 hart 有一條 FIFO 就緒佇列、一把自旋鎖和獨立的排程堆疊。新工作輪流分配給線上的 hart，已執行過的工作優先回到上次執行的 hart。`scheduler_next` 先取本地隊首，沒有工作才依序檢查其他佇列。本地入列與取隊首為 O(1)，掃描其他佇列為 O(H)，指定移除為 O(H + T)，H 是 hart 上限，T 是就緒執行緒數。
 
-各 hart 共用一條就緒佇列。執行期間操作佇列時會持有核心全域鎖（Big Kernel Lock）並關閉本地監督模式中斷。每個 hart 各自保存目前的執行緒、排程器堆疊與上下文。RR 時間片為 50 ms，核心態搶占會等到安全檢查點。`ps` 會列出佇列、核心鎖競爭次數與累積等待時間。
+`thread_transition` 在大鎖內管理狀態與入列資格。閒置 hart 從 WFI 返回後，可在大鎖外呼叫 `scheduler_balance_idle`，依 hart 編號遞增嘗試上鎖，將其他佇列多出的工作移到空佇列。若任一把鎖忙碌，就放開已取得的鎖並略過這個候選佇列。移轉只改鏈結與計數，不改 Thread 狀態。釋放所有佇列鎖後才重新取得大鎖並派發。RR 時間片為 50 ms。`ps` 先擷取佇列快照，放鎖後再印出各 hart 的 TID 與 steals。詳見 [Spec 36](./SPEC-36-smp-bkl.md)。
 
 參考筆記：`notes/ch5 CPU schedueling.md`「Round-Robin 理論觀念」與非搶占式核心。counter 仍主動 yield，其交替本身不是計時器證據；Spec 15 以既有無 yield 指令迴圈驗證真正搶占。ps 顯示時間片／中斷數，pcb 顯示派發／搶占數。
 

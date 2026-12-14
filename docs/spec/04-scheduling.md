@@ -76,7 +76,7 @@ Thread *scheduler_next(void) {
 
 固定範例中，A 已在 Hart 0 上跑，B、C 留在就緒佇列。50 ms 到期後，動畫先顯示 A 回到隊尾，排列變成 `B → C → A`。同一個模擬時間的下一格，B 從隊首取出，佇列剩 `C → A`。把兩個動作畫開，就能看清楚 Ready 和 Running 分別在哪一步改變。
 
-核心的計時器中斷呼叫 `thread_preempt()`，讓目前執行緒轉回 Ready。排程器的 `scheduler_next()` 再從隊首取出下一條執行緒。若系統只剩 A 可執行，A 回隊尾後會再次被選中並取得新的時間片。 [計時器中斷](https://github.com/johnson931128/WUWAOS/blob/main/arch/riscv/trap.c#L67) · [就緒佇列](https://github.com/johnson931128/WUWAOS/blob/main/kernel/proc/scheduler.c#L22)
+核心的計時器中斷呼叫 `thread_preempt()`，讓目前執行緒轉回 Ready。排程器的 `scheduler_next()` 再從隊首取出下一條執行緒。若系統只剩 A 可執行，A 回隊尾後會再次被選中並取得新的時間片。 [計時器中斷](https://github.com/johnson931128/WUWAOS/blob/c8709d5/arch/riscv/trap.c) · [就緒佇列](https://github.com/johnson931128/WUWAOS/blob/5ecdc8d/kernel/proc/scheduler.c)
 
 <SchedulingDemo mode="round-robin" />
 
@@ -120,19 +120,21 @@ flowchart TB
   H2 --> S2["current 2<br/>排程堆疊 2"]
   H3 --> S3["current 3<br/>排程堆疊 3"]
   S0 & S1 & S2 & S3 --> K["共享核心"]
-  K --> R["就緒佇列"]
+  K --> R["各 Hart 的就緒佇列"]
   K --> P["行程與執行緒表"]
   K --> M["記憶體管理"]
   K --> F["檔案系統"]
 ```
 
-假設就緒佇列只剩 A。若兩個 Hart 同時讀到隊首是 A，接著各自把 A 設為 current，同一份執行緒狀態就可能被使用兩次。因此，**選出 A、移出佇列、標記為執行中**這一連串動作必須受到保護。第 6 章用[兩次加一只得到 1](./06-synchronization-tools.md#lost-update) 說明競爭怎麼發生。
+假設 A 上次在 Hart 0 執行，時間片結束後會回到 Hart 0 的隊尾。若 Hart 1 沒有工作，可以從其他佇列取走一條 Thread。這樣既讓 A 有機會重用快取，也能讓閒置的 Hart 分擔工作。每條佇列內採用 RR，跨佇列沒有全域 FIFO 順序。
+
+假設 Hart 0 的就緒佇列只剩 A。若兩個 Hart 同時讀到隊首是 A，接著各自把 A 設為 current，同一份執行緒狀態就可能被使用兩次。因此，**選出 A、移出佇列、標記為執行中**這一連串動作必須受到保護。第 6 章用[兩次加一只得到 1](./06-synchronization-tools.md#lost-update) 說明競爭怎麼發生。
 
 <div class="tb-box wuwaos">
 <span class="tb-label">WUWAOS 多核心（SMP）實作對照</span>
 
 - **使用者態真並行**：每個 Hart 擁有獨立的 `current` 執行緒與排程器上下文；兩個 Hart 可以同時平行執行兩條使用者執行緒（即使屬於同一個行程）。
-- **核心態大鎖保護**：進入核心後，由共享核心鎖序列化受保護的核心資料結構，簡化早期多核心同步複雜度（相較 Linux 細粒度鎖，更易於教學追蹤）。
+- **每條佇列各有一把鎖**。閒置 Hart 可以在大鎖外移轉工作。實際派發、狀態切換與回收仍由大鎖保護。執行 `ps` 可看到各 Hart 的佇列和累計竊取次數。
 - **實機觀察**：在 Shell 執行 `ps` 可看 `Ready TID queue`，`pcb <pid>` 可看各行程最近的 Hart、派發與搶占次數；也可以用 `spawn worker` → `ps` → `wakeup 7` → `wait <pid>` 親手走完一次阻塞與喚醒週期。
 </div>
 
@@ -142,4 +144,4 @@ flowchart TB
 
 <SchedulingLab />
 
-原始碼與驗收：[就緒佇列 (`kernel/proc/scheduler.c`)](https://github.com/johnson931128/WUWAOS/blob/3a3b273/kernel/proc/scheduler.c) · [排程與切換 (`kernel/proc/process.c`)](https://github.com/johnson931128/WUWAOS/blob/3a3b273/kernel/proc/process.c#L1331) · [計時器排程規格](../SPEC-15-timer-rr.md) · [既有驗收](../SPEC-35-copy-on-write.md#_2026-11-22-qemu-驗證)
+原始碼與驗收：[就緒佇列 (`kernel/proc/scheduler.c`)](https://github.com/johnson931128/WUWAOS/blob/5ecdc8d/kernel/proc/scheduler.c) · [排程與切換 (`kernel/proc/process.c`)](https://github.com/johnson931128/WUWAOS/blob/bab83ca/kernel/proc/process.c#L1283) · [計時器排程規格](../SPEC-15-timer-rr.md) · [既有驗收](../SPEC-35-copy-on-write.md#_2026-11-22-qemu-驗證)

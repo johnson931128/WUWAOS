@@ -24,7 +24,7 @@
 
 ## 四個 Hart 為什麼會排隊？ {#bkl}
 
-[四個 Hart](./04-scheduling.md#多個-hart-怎麼分工) 可以同時跑使用者程式。當其中一個從 U-mode 透過 `ecall` 進入核心，[trap.S](https://github.com/johnson931128/WUWAOS/blob/5e8baca/arch/riscv/trap.S#L60-L81) 會先取得全域自旋鎖（Big Kernel Lock，BKL），才呼叫 `trap_handler`。返回 U-mode 前會釋放鎖。
+[四個 Hart](./04-scheduling.md#多個-hart-怎麼分工) 可以同時跑使用者程式。在拆鎖前的版本中，當其中一個從 U-mode 透過 `ecall` 進入核心，[trap.S](https://github.com/johnson931128/WUWAOS/blob/5e8baca/arch/riscv/trap.S#L60-L81) 會先取得全域自旋鎖（Big Kernel Lock，BKL），才呼叫 `trap_handler`。返回 U-mode 前會釋放鎖。
 
 ```mermaid
 ---
@@ -45,7 +45,9 @@ flowchart TB
 
 假設 Hart 0 正在修改就緒佇列，Hart 1 只想呼叫 `getpid()` 查自己的 PID。雖然兩件事操作的資料不同，Hart 1 還沒進到系統呼叫分派就得等。這就是大鎖的代價。圖中等待者仍在執行檢查鎖的指令，沒有被放入睡眠佇列。
 
-三輪 QEMU 測試中，四個 Hart 的鎖競爭率中位數達 **89.7%**，每秒完成的 `getpid()` 從單 Hart 的 **36,431** 降至 **27,036**。競爭率表示第一次取鎖失敗的比例，無法直接換算成 CPU 空轉時間。[Spec 36](../SPEC-36-smp-bkl.md) 列出測試條件與拆鎖順序。
+現行 [trap_try_identity](https://github.com/johnson931128/WUWAOS/blob/c8709d5/arch/riscv/trap.c) 可在取得大鎖前直接讀取目前執行緒的 PID 或 TID。若有待處理的已啟用中斷或取消要求，這兩個呼叫仍會走原本的上鎖流程。其他系統呼叫也仍可能出現圖中的等待。
+
+拆鎖前的三輪 QEMU 測試中，四個 Hart 的鎖競爭率中位數達 **89.7%**，每秒完成的 `getpid()` 從單 Hart 的 **36,431** 降至 **27,036**。競爭率表示第一次取鎖失敗的比例，無法直接換算成 CPU 空轉時間。[Spec 36](../SPEC-36-smp-bkl.md) 列出測試條件與拆鎖順序。
 
 ## 恐龍書核心理論：Mutex Lock vs. Semaphore
 
