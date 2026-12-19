@@ -187,12 +187,18 @@ static uint64_t permissions(const VmSpace *space, size_t index) {
 }
 
 static int running_remotely(uintptr_t root) {
+    int running = 0;
+    proc_lock_acquire();
     for (int i = 0; i < THREAD_LIMIT; ++i) {
         const Thread *thread = thread_slot(i);
         if (thread->state == THREAD_RUNNING && thread->last_hart != hart_id() &&
-            thread->process->page_table == root) return 1;
+            thread->process->page_table == root) {
+            running = 1;
+            break;
+        }
     }
-    return 0;
+    proc_lock_release();
+    return running;
 }
 
 typedef struct {

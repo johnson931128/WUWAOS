@@ -33,10 +33,20 @@ static int copy_fs_path_from(uintptr_t root, uintptr_t address, const char cwd[F
     return result < 0 ? result : path_absolute(cwd, input, output);
 }
 
+static void snapshot_process_cwd(Process *process, char cwd[FS_PATH_MAX], char previous[FS_PATH_MAX]) {
+    proc_lock_acquire();
+    if (cwd) {
+        for (size_t i = 0; i < FS_PATH_MAX; ++i) cwd[i] = process->cwd[i];
+    }
+    if (previous) {
+        for (size_t i = 0; i < FS_PATH_MAX; ++i) previous[i] = process->previous_cwd[i];
+    }
+    proc_lock_release();
+}
+
 static int copy_fs_path(uintptr_t root, uintptr_t address, char output[FS_PATH_MAX]) {
     char cwd[FS_PATH_MAX];
-    Process *process = process_current();
-    for (size_t i = 0; i < sizeof(cwd); ++i) cwd[i] = process->cwd[i];
+    snapshot_process_cwd(process_current(), cwd, 0);
     return copy_fs_path_from(root, address, cwd, output);
 }
 
@@ -181,9 +191,8 @@ void syscall_dispatch(TrapFrame *frame) {
         char cwd[FS_PATH_MAX];
         char previous[FS_PATH_MAX];
         Process *process = process_current();
-        for (size_t i = 0; i < sizeof(cwd); ++i) cwd[i] = process->cwd[i];
-        for (size_t i = 0; i < sizeof(previous); ++i) previous[i] = process->previous_cwd[i];
-        result = copy_path(process_current()->page_table, frame->registers[10], path);
+        snapshot_process_cwd(process, cwd, previous);
+        result = copy_path(process->page_table, frame->registers[10], path);
         if (result == 0) {
             if (path[0] == '-' && path[1] == 0) {
                 if (!previous[0]) result = -2;
@@ -195,7 +204,7 @@ void syscall_dispatch(TrapFrame *frame) {
     case SYS_GETCWD: {
         Process *process = process_current();
         char cwd[FS_PATH_MAX];
-        for (size_t i = 0; i < sizeof(cwd); ++i) cwd[i] = process->cwd[i];
+        snapshot_process_cwd(process, cwd, 0);
         size_t length = 0;
         while (cwd[length]) ++length;
         ++length;
@@ -254,7 +263,7 @@ void syscall_dispatch(TrapFrame *frame) {
         char source[FS_PATH_MAX], destination[FS_PATH_MAX];
         char cwd[FS_PATH_MAX];
         Process *process = process_current();
-        for (size_t i = 0; i < sizeof(cwd); ++i) cwd[i] = process->cwd[i];
+        snapshot_process_cwd(process, cwd, 0);
         result = copy_fs_path_from(process->page_table, frame->registers[10], cwd, source);
         if (result == 0) result = copy_fs_path_from(process->page_table, frame->registers[11], cwd, destination);
         if (result == 0) result = number == SYS_FS_LINK ? fs_link(source, destination) : fs_copy(source, destination);

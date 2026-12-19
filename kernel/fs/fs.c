@@ -1,5 +1,6 @@
 #include "kernel/fs/fs.h"
 #include "kernel/proc/gate.h"
+#include "kernel/proc/spinlock.h"
 #include "drivers/virtio/block.h"
 #include "kernel/io/console.h"
 #include "kernel/proc/process.h"
@@ -79,10 +80,12 @@ typedef struct BatchWrite {
     long result;
     int done;
 } BatchWrite;
+static SpinLock fs_batch_lock = SPINLOCK_INIT("fs_batch");
 static BatchWrite *batch_head, *batch_tail;
 static unsigned batch_count;
 static uint64_t batch_deadline;
 static KernelEventSource batch_event;
+static int batch_event_ready;
 static unsigned char orphan_candidates[FS_INODE_COUNT];
 static int offline;
 static uint32_t transaction_depth;
@@ -1005,7 +1008,8 @@ static long drop_name(uint32_t number, Inode *inode) {
 }
 
 void fs_note_inode_closed(uint32_t number) {
-    if (inode_links_enabled && number < FS_INODE_COUNT) orphan_candidates[number] = 1;
+    if (inode_links_enabled && number < FS_INODE_COUNT)
+        __atomic_store_n(&orphan_candidates[number], 1, __ATOMIC_RELEASE);
 }
 
 void fs_reap_orphans(void) {
@@ -1014,7 +1018,7 @@ void fs_reap_orphans(void) {
     int batch = 0;
     long result = 0;
     for (uint32_t number = 0; number < superblock.inode_count; ++number) {
-        if (!orphan_candidates[number] || io_inode_is_open(number)) continue;
+        if (!__atomic_load_n(&orphan_candidates[number], __ATOMIC_ACQUIRE) || io_inode_is_open(number)) continue;
         Inode inode;
         if (inode_read(number, &inode) < 0) break;
         if ((inode.type == FS_TYPE_FILE || inode.type == WUWA_FILE_DEVICE) && !inode.links) {
@@ -1024,7 +1028,7 @@ void fs_reap_orphans(void) {
             if (result < 0) break;
             continue;
         }
-        orphan_candidates[number] = 0;
+        __atomic_store_n(&orphan_candidates[number], 0, __ATOMIC_RELEASE);
     }
     if (batch) (void)transaction_end(result);
     (void)fs_scope_leave();
@@ -1522,38 +1526,66 @@ long fs_replace(const char *path, const void *buffer, size_t length) {
 
 void fs_commit_queued_writes(void) {
     /* Only the scheduler submits a batch. The FS gate excludes direct writers. */
-    if (!batch_head || (batch_count < FS_BATCH_LIMIT &&
-        (int64_t)(clock_ticks() - batch_deadline) < 0)) return;
+    spinlock_acquire(&fs_batch_lock);
+    const int ready = batch_head != 0 &&
+        (batch_count >= FS_BATCH_LIMIT || (int64_t)(clock_ticks() - batch_deadline) >= 0);
+    spinlock_release(&fs_batch_lock);
+    if (!ready) return;
     if (kernel_gate_try_enter(&filesystem_gate) < 0) return;
+
+    spinlock_acquire(&fs_batch_lock);
+    BatchWrite *list = batch_head;
+    const unsigned count = batch_count;
+    batch_head = batch_tail = 0;
+    batch_count = 0;
+    spinlock_release(&fs_batch_lock);
+
+    if (!list) {
+        (void)fs_scope_leave();
+        return;
+    }
     long commit = transaction_begin();
     if (commit == 0) {
-        for (BatchWrite *entry = batch_head; entry; entry = entry->next) {
+        for (BatchWrite *entry = list; entry; entry = entry->next) {
             commit = fs_write_inode_impl(entry->inode, entry->offset, entry->buffer, entry->length);
             entry->result = commit;
             if (commit < 0) break;
         }
         commit = transaction_end(commit);
     }
-    (void)fs_scope_leave();
-    if (commit == 0 && batch_count > 1) {
+    if (commit == 0 && count > 1) {
         ++write_batches;
-        batched_writes += batch_count;
+        batched_writes += count;
     }
-    for (BatchWrite *entry = batch_head; entry; entry = entry->next) {
+    (void)fs_scope_leave();
+
+    spinlock_acquire(&fs_batch_lock);
+    for (BatchWrite *entry = list; entry; entry = entry->next) {
         if (commit < 0) entry->result = commit;
         entry->done = 1;
     }
-    batch_head = batch_tail = 0;
-    batch_count = 0;
+    spinlock_release(&fs_batch_lock);
     event_source_notify(&batch_event, 0);
 }
 
 long fs_queue_inode_write(uint32_t number, size_t offset, const void *buffer, size_t length) {
-    if (!thread_wait_allowed() || batch_count == FS_BATCH_LIMIT) return fs_write_inode(number, offset, buffer, length);
-    if (!batch_event.active && event_source_init(&batch_event, 1) < 0) return ERR_IO;
+    if (!thread_wait_allowed()) return fs_write_inode(number, offset, buffer, length);
+    if (!__atomic_load_n(&batch_event_ready, __ATOMIC_ACQUIRE)) {
+        if (event_source_init(&batch_event, 1) == 0 || batch_event.active) {
+            __atomic_store_n(&batch_event_ready, 1, __ATOMIC_RELEASE);
+        } else {
+            return ERR_IO;
+        }
+    }
     int error = thread_cancel_defer_enter();
     if (error < 0) return error;
     BatchWrite entry = { .inode = number, .offset = offset, .length = length, .buffer = buffer };
+    spinlock_acquire(&fs_batch_lock);
+    if (batch_count >= FS_BATCH_LIMIT) {
+        spinlock_release(&fs_batch_lock);
+        (void)thread_cancel_defer_leave();
+        return fs_write_inode(number, offset, buffer, length);
+    }
     if (batch_tail) batch_tail->next = &entry;
     else {
         batch_head = &entry;
@@ -1561,10 +1593,16 @@ long fs_queue_inode_write(uint32_t number, size_t offset, const void *buffer, si
     }
     batch_tail = &entry;
     ++batch_count;
-    while (!entry.done) {
+    spinlock_release(&fs_batch_lock);
+
+    for (;;) {
         uint32_t generation;
         uint64_t sequence;
         (void)event_source_snapshot(&batch_event, &generation, &sequence);
+        spinlock_acquire(&fs_batch_lock);
+        const int done = entry.done;
+        spinlock_release(&fs_batch_lock);
+        if (done) break;
         (void)thread_wait_event(&batch_event, generation, sequence, 0, ERR_TIMED_OUT);
     }
     (void)thread_cancel_defer_leave();

@@ -57,6 +57,17 @@ void console_puts(const char *text) {
     spinlock_release(&uart_tx_lock);
 }
 
+void console_write_uart_bytes(const unsigned char *bytes, size_t length) {
+    if (!bytes || length == 0) return;
+    if (spinlock_held(&uart_tx_lock)) {
+        for (size_t i = 0; i < length; ++i) uart_write_char_locked((char)bytes[i]);
+        return;
+    }
+    spinlock_acquire(&uart_tx_lock);
+    for (size_t i = 0; i < length; ++i) uart_write_char_locked((char)bytes[i]);
+    spinlock_release(&uart_tx_lock);
+}
+
 void console_hex(unsigned long value) {
     static const char digits[] = "0123456789abcdef";
     console_puts("0x");

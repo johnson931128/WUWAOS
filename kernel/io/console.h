@@ -4,6 +4,7 @@
 
 void console_putc(char character);
 void console_puts(const char *text);
+void console_write_uart_bytes(const unsigned char *bytes, size_t length);
 void console_hex(unsigned long value);
 void console_number(long value);
 int console_getc(void);
