@@ -10,7 +10,7 @@
 - **FD**：`fstat` 和唯讀目錄 FD 已通過基本 QEMU Flash CLI 驗收。
 - **WUFS**：WUFS0003 另存升級、hard link、unlink 後保留 FD、最後關閉回收、跨操作 cache 和有界 FD 寫入批次提交已通過 CLI 驗收。已驗證重啟持久性與 redo 重播。
 - **驅動介面**：WUFS0003 console 裝置節點與 PLIC UART RX 中斷已通過 CLI 驗收。
-- **排程**：共享核心鎖、多 hart 排程與安全檢查點的核心態搶占已實作。QEMU 2／3 hart 直接與 Flash CLI 驗收通過。GUI 和長時間壓測為 `NOT_RUN`。
+- **排程與 SMP（零 BKL）**：已徹底移除全域 Big Kernel Lock（`8cea5e3`–`cafd361`），改由共用 `SpinLock`、底層／裝置鎖、`proc_lock` 跨 `context_switch` 交接、TTY／IO／FS 細粒度鎖，以及兩層 per-`VmSpace` 快路徑與精準遠端 TLB 失效保護。QEMU 1–4 Hart 直接與 Flash CLI、COW 2／3 Hart、Thread Stage A 及主機 50,000 次排程壓測全部通過；4 Hart `fault` 吞吐量較 BKL 版本提升 18.6x（3.40x 多 Hart 加速），`pipe` 提升 7.5x。詳見 [Spec 36](../docs/SPEC-36-smp-bkl.md)。GUI 和長時間壓測仍為 `NOT_RUN`。
 
 ## 既有實作與驗收
 
