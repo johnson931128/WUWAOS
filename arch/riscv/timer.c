@@ -46,7 +46,7 @@ void timer_start_deadline(uint64_t deadline) {
 void timer_interrupt(void) {
     set_deadline(UINT64_MAX); /* Acknowledge even an unexpected pending interrupt. */
     armed[hart_id()] = 0;
-    ++interrupts;
+    __atomic_fetch_add(&interrupts, 1, __ATOMIC_RELAXED);
 }
 
-uint64_t timer_interrupt_count(void) { return interrupts; }
+uint64_t timer_interrupt_count(void) { return __atomic_load_n(&interrupts, __ATOMIC_RELAXED); }

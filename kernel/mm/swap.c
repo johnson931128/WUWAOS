@@ -2,9 +2,11 @@
 #include "drivers/virtio/block.h"
 #include "kernel/io/console.h"
 #include "kernel/mm/page.h"
+#include "kernel/proc/spinlock.h"
 
 #define MAX_SLOTS 4096U
 #define SECTORS_PER_PAGE 8U
+static SpinLock swap_lock = SPINLOCK_INIT("swap");
 static uint8_t bitmap[MAX_SLOTS / 8];
 static unsigned int slots, used;
 
@@ -28,30 +30,39 @@ void swap_init(void) {
 }
 
 unsigned int swap_alloc(void) {
+    spinlock_acquire(&swap_lock);
     for (unsigned int i = 0; i < slots; ++i) {
         const uint8_t mask = (uint8_t)(1U << (i % 8));
         if ((bitmap[i / 8] & mask) == 0) {
             bitmap[i / 8] |= mask;
             ++used;
+            spinlock_release(&swap_lock);
             return i + 1;
         }
     }
+    spinlock_release(&swap_lock);
     return 0;
 }
 
 void swap_free(unsigned int slot) {
+    spinlock_acquire(&swap_lock);
     if (slot == 0 || slot > slots || !(bitmap[(slot - 1) / 8] & (1U << ((slot - 1) % 8)))) {
+        spinlock_release(&swap_lock);
         console_puts("[swap] Invalid slot release\n");
         kernel_idle();
     }
     --slot;
     bitmap[slot / 8] &= (uint8_t)~(1U << (slot % 8));
     --used;
+    spinlock_release(&swap_lock);
 }
 
 static int transfer(unsigned int slot, uintptr_t page, int write) {
-    if (slot == 0 || slot > slots || (page & (PAGE_SIZE - 1)) != 0 ||
-        !(bitmap[(slot - 1) / 8] & (1U << ((slot - 1) % 8)))) return -1;
+    spinlock_acquire(&swap_lock);
+    const int valid = slot != 0 && slot <= slots && (page & (PAGE_SIZE - 1)) == 0 &&
+        (bitmap[(slot - 1) / 8] & (1U << ((slot - 1) % 8))) != 0;
+    spinlock_release(&swap_lock);
+    if (!valid) return -1;
     for (unsigned int i = 0; i < SECTORS_PER_PAGE; ++i) {
         const uint32_t sector = SECTORS_PER_PAGE * slot + i;
         void *buffer = (void *)(page + i * 512U);
@@ -62,5 +73,10 @@ static int transfer(unsigned int slot, uintptr_t page, int write) {
 
 int swap_read(unsigned int slot, uintptr_t page) { return transfer(slot, page, 0); }
 int swap_write(unsigned int slot, uintptr_t page) { return transfer(slot, page, 1); }
-unsigned int swap_used(void) { return used; }
+unsigned int swap_used(void) {
+    spinlock_acquire(&swap_lock);
+    const unsigned int count = used;
+    spinlock_release(&swap_lock);
+    return count;
+}
 unsigned int swap_total(void) { return slots; }

@@ -2,6 +2,7 @@
 #include "arch/riscv/clock.h"
 #include "drivers/virtio/mmio.h"
 #include "kernel/io/console.h"
+#include "kernel/proc/spinlock.h"
 #include <stddef.h>
 
 #define QUEUE_SIZE 32U
@@ -41,6 +42,7 @@ typedef struct {
     int initialized;
 } InputDevice;
 
+static SpinLock input_lock = SPINLOCK_INIT("virtio_input");
 static InputDevice devices[2];
 static unsigned int device_count;
 static InputMessage messages[MESSAGE_CAPACITY];
@@ -188,12 +190,23 @@ static void push_message(InputMessage message) {
 }
 
 int input_next_message(InputMessage *message) {
-    if (!message || message_read == message_write) return 0;
+    if (!message) return 0;
+    spinlock_acquire(&input_lock);
+    if (message_read == message_write) {
+        spinlock_release(&input_lock);
+        return 0;
+    }
     *message = messages[message_read++ % MESSAGE_CAPACITY];
+    spinlock_release(&input_lock);
     return 1;
 }
 
-unsigned int input_overflow_count(void) { return overflow_count; }
+unsigned int input_overflow_count(void) {
+    spinlock_acquire(&input_lock);
+    const unsigned int count = overflow_count;
+    spinlock_release(&input_lock);
+    return count;
+}
 
 static void commit_device_batch(InputDevice *device) {
     if (device->role == ROLE_TABLET && device->pointer_changed) {
@@ -235,6 +248,8 @@ static void poll_device(InputDevice *device) {
 }
 
 void input_poll(void) {
+    spinlock_acquire(&input_lock);
     poll_device(&devices[0]);
     poll_device(&devices[1]);
+    spinlock_release(&input_lock);
 }

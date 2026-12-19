@@ -1,5 +1,7 @@
 #include "arch/riscv/irq.h"
+#include "arch/riscv/hart.h"
 #include "kernel/io/console.h"
+#include "kernel/proc/spinlock.h"
 
 #define PAGE_BYTES 4096UL
 #define SEIE (1UL << 9)
@@ -221,29 +223,49 @@ static void dispatch_sources(void) {
     __asm__ volatile("csrc sie, %0" : : "r"(SEIE) : "memory");
 }
 
-static int in_handler;
+static SpinLock irq_lock = SPINLOCK_INIT("plic_irq");
+static int in_handler[HART_LIMIT];
 
-int irq_in_handler(void) { return in_handler; }
+int irq_in_handler(void) {
+    const unsigned id = hart_id();
+    return id < HART_LIMIT ? in_handler[id] : 0;
+}
 
 void irq_dispatch(void) {
     /* IRQ callbacks may acknowledge DMA, but must never acquire sleeping locks. */
-    in_handler = 1;
+    const unsigned id = hart_id();
+    if (id < HART_LIMIT) in_handler[id] = 1;
+    spinlock_acquire(&irq_lock);
     dispatch_sources();
-    in_handler = 0;
+    spinlock_release(&irq_lock);
+    if (id < HART_LIMIT) in_handler[id] = 0;
 }
 
 void irq_print_stats(void) {
-    console_puts("IRQ: PLIC="); console_puts(!available ? "unavailable" : enabled ? "enabled" : "disabled");
-    console_puts(" external="); console_number((long)entries);
-    console_puts(" claims="); console_number((long)claims);
-    console_puts(" unhandled="); console_number((long)unhandled);
-    console_puts(" invalid="); console_number((long)invalid);
-    console_puts(" budget="); console_number((long)budget_exhausted); console_putc('\n');
-    for (uint32_t id = 1; available && id <= source_count; ++id) {
-        const IrqSlot *slot = &slots[id];
-        if (!slot->service) continue;
-        console_puts("  IRQ "); console_number(id); console_putc(' '); console_puts(slot->name);
-        console_puts(" handled="); console_number((long)slot->handled);
-        console_puts(" spurious="); console_number((long)slot->spurious); console_putc('\n');
+    spinlock_acquire(&irq_lock);
+    const int avail = available, en = enabled;
+    const uint64_t ent = entries, clm = claims, unh = unhandled, inv = invalid, bud = budget_exhausted;
+    struct { uint32_t id; const char *name; uint64_t handled, spurious; } snap[IRQ_ROUTE_LIMIT];
+    unsigned int snap_count = 0;
+    for (uint32_t id = 1; avail && id <= source_count && snap_count < IRQ_ROUTE_LIMIT; ++id) {
+        if (!slots[id].service) continue;
+        snap[snap_count].id = id;
+        snap[snap_count].name = slots[id].name;
+        snap[snap_count].handled = slots[id].handled;
+        snap[snap_count].spurious = slots[id].spurious;
+        ++snap_count;
+    }
+    spinlock_release(&irq_lock);
+
+    console_puts("IRQ: PLIC="); console_puts(!avail ? "unavailable" : en ? "enabled" : "disabled");
+    console_puts(" external="); console_number((long)ent);
+    console_puts(" claims="); console_number((long)clm);
+    console_puts(" unhandled="); console_number((long)unh);
+    console_puts(" invalid="); console_number((long)inv);
+    console_puts(" budget="); console_number((long)bud); console_putc('\n');
+    for (unsigned int i = 0; i < snap_count; ++i) {
+        console_puts("  IRQ "); console_number(snap[i].id); console_putc(' '); console_puts(snap[i].name);
+        console_puts(" handled="); console_number((long)snap[i].handled);
+        console_puts(" spurious="); console_number((long)snap[i].spurious); console_putc('\n');
     }
 }

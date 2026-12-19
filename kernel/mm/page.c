@@ -1,11 +1,13 @@
 #include "arch/riscv/fdt.h"
 #include "kernel/mm/page.h"
 #include "kernel/io/console.h"
+#include "kernel/proc/spinlock.h"
 
 typedef struct FreePage {
     struct FreePage *next;
 } FreePage;
 
+static SpinLock page_lock = SPINLOCK_INIT("page");
 static FreePage *free_head;
 static uintptr_t pool_start, pool_end;
 static size_t free_count, total_count;
@@ -49,12 +51,17 @@ void page_init(const void *fdt) {
 }
 
 uintptr_t page_alloc(void) {
-    if (free_head == 0) return 0;
+    spinlock_acquire(&page_lock);
+    if (free_head == 0) {
+        spinlock_release(&page_lock);
+        return 0;
+    }
     const uintptr_t address = (uintptr_t)free_head;
     free_head = free_head->next;
     const size_t index = (address - RAM_BASE) / PAGE_SIZE;
     allocated[index / 8] |= (uint8_t)(1U << (index % 8));
     --free_count;
+    spinlock_release(&page_lock);
     volatile uint8_t *bytes = (volatile uint8_t *)address;
     for (size_t i = 0; i < PAGE_SIZE; ++i) bytes[i] = 0;
     return address;
@@ -62,6 +69,7 @@ uintptr_t page_alloc(void) {
 
 uintptr_t page_alloc_contiguous(size_t pages) {
     if (pages == 0) return 0;
+    spinlock_acquire(&page_lock);
     FreePage **link = &free_head;
     while (*link != 0) {
         FreePage *first = *link;
@@ -79,6 +87,9 @@ uintptr_t page_alloc_contiguous(size_t pages) {
             for (size_t i = 0; i < pages; ++i) {
                 const size_t index = (address - RAM_BASE) / PAGE_SIZE + i;
                 allocated[index / 8] |= (uint8_t)(1U << (index % 8));
+            }
+            spinlock_release(&page_lock);
+            for (size_t i = 0; i < pages; ++i) {
                 volatile uint8_t *bytes = (volatile uint8_t *)(address + i * PAGE_SIZE);
                 for (size_t byte = 0; byte < PAGE_SIZE; ++byte) bytes[byte] = 0;
             }
@@ -86,6 +97,7 @@ uintptr_t page_alloc_contiguous(size_t pages) {
         }
         link = &first->next;
     }
+    spinlock_release(&page_lock);
     return 0;
 }
 
@@ -95,23 +107,32 @@ void page_free(uintptr_t address) {
     }
     const size_t index = (address - RAM_BASE) / PAGE_SIZE;
     const uint8_t mask = (uint8_t)(1U << (index % 8));
-    if ((allocated[index / 8] & mask) == 0) page_panic("Double page free");
+    spinlock_acquire(&page_lock);
+    if ((allocated[index / 8] & mask) == 0) {
+        spinlock_release(&page_lock);
+        page_panic("Double page free");
+    }
     allocated[index / 8] &= (uint8_t)~mask;
     FreePage *node = (FreePage *)address;
     node->next = free_head;
     free_head = node;
     ++free_count;
+    spinlock_release(&page_lock);
 }
 
 void page_print_stats(void) {
+    size_t free_pages, pool_pages;
+    page_get_stats(&free_pages, &pool_pages);
     console_puts("Memory pages: free=");
-    console_number((long)free_count);
+    console_number((long)free_pages);
     console_puts(" total=");
-    console_number((long)total_count);
+    console_number((long)pool_pages);
     console_puts(" page_size=4096\n");
 }
 
 void page_get_stats(size_t *free_pages, size_t *pool_pages) {
+    spinlock_acquire(&page_lock);
     *free_pages = free_count;
     *pool_pages = total_count;
+    spinlock_release(&page_lock);
 }

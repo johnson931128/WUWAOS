@@ -1,7 +1,18 @@
 #include "kernel/io/console.h"
 #include "kernel/io/tty.h"
 #include "kernel/proc/process.h"
+#include "kernel/proc/spinlock.h"
 #include "drivers/uart/uart.h"
+
+static SpinLock uart_tx_lock = SPINLOCK_INIT("uart_tx");
+static SpinLock uart_rx_lock = SPINLOCK_INIT("uart_rx");
+
+static void uart_write_char_locked(char character) {
+    if (character == '\n') {
+        uart_putc_raw('\r');
+    }
+    uart_putc_raw(character);
+}
 
 void console_set_route_tty(TtyId id, long owner_pid) {
     Thread *thread = thread_current_or_null();
@@ -16,16 +27,34 @@ void console_putc(char character) {
         (void)tty_output_write(thread->console_route_tty, &byte, 1);
         return;
     }
-    if (character == '\n') {
-        console_putc('\r');
+    if (spinlock_held(&uart_tx_lock)) {
+        uart_write_char_locked(character);
+        return;
     }
-    uart_putc_raw(character);
+    spinlock_acquire(&uart_tx_lock);
+    uart_write_char_locked(character);
+    spinlock_release(&uart_tx_lock);
 }
 
 void console_puts(const char *text) {
-    while (*text != '\0') {
-        console_putc(*text++);
+    Thread *thread = thread_current_or_null();
+    if (thread && thread->console_route_tty != TTY_ID_INVALID) {
+        while (*text != '\0') {
+            console_putc(*text++);
+        }
+        return;
     }
+    if (spinlock_held(&uart_tx_lock)) {
+        while (*text != '\0') {
+            uart_write_char_locked(*text++);
+        }
+        return;
+    }
+    spinlock_acquire(&uart_tx_lock);
+    while (*text != '\0') {
+        uart_write_char_locked(*text++);
+    }
+    spinlock_release(&uart_tx_lock);
 }
 
 void console_hex(unsigned long value) {
@@ -54,7 +83,10 @@ void console_number(long value) {
 }
 
 int console_getc(void) {
-    return uart_getc_raw();
+    spinlock_acquire(&uart_rx_lock);
+    const int ch = uart_getc_raw();
+    spinlock_release(&uart_rx_lock);
+    return ch;
 }
 
 _Noreturn void kernel_idle(void) {

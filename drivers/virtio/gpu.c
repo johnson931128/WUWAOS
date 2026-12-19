@@ -5,6 +5,7 @@
 #include "kernel/io/diagnostic.h"
 #include "kernel/mm/page.h"
 #include "kernel/proc/process.h"
+#include "kernel/proc/spinlock.h"
 #include <stddef.h>
 
 #define QUEUE_SIZE 8U
@@ -72,6 +73,7 @@ typedef struct {
     int pending_valid, initialized, resource_attached;
 } GpuDevice;
 static GpuDevice gpu;
+static SpinLock gpu_lock = SPINLOCK_INIT("virtio_gpu");
 
 int gpu_probe(const Fdt *tree) {
     unsigned int cursor = 0;
@@ -254,9 +256,14 @@ static void start_transfer(void) {
 int gpu_present(uint32_t x, uint32_t y, uint32_t width, uint32_t height) {
     if (!gpu.framebuffer || width == 0 || height == 0 || x >= GPU_WIDTH || y >= GPU_HEIGHT ||
         width > GPU_WIDTH - x || height > GPU_HEIGHT - y) return -1;
-    if (gpu.state == GPU_DISABLED) return -1;
+    spinlock_acquire(&gpu_lock);
+    if (gpu.state == GPU_DISABLED) {
+        spinlock_release(&gpu_lock);
+        return -1;
+    }
     if (process_runtime_started()) {
         merge_rectangle(&gpu.pending, &gpu.pending_valid, x, y, width, height);
+        spinlock_release(&gpu_lock);
         return 0;
     }
     const GpuRectangle rectangle = { x, y, width, height };
@@ -264,14 +271,24 @@ int gpu_present(uint32_t x, uint32_t y, uint32_t width, uint32_t height) {
     gpu.command.transfer = (GpuTransferCommand){ .header = header(GPU_CMD_TRANSFER_TO_HOST_2D),
         .offset = ((uint64_t)y * GPU_WIDTH + x) * 4U, .resource_id = GPU_RESOURCE_ID,
         .rectangle = rectangle };
-    if (command_sync(sizeof(gpu.command.transfer)) < 0) return -1;
+    if (command_sync(sizeof(gpu.command.transfer)) < 0) {
+        spinlock_release(&gpu_lock);
+        return -1;
+    }
     gpu.command.flush = (GpuFlushCommand){ .header = header(GPU_CMD_RESOURCE_FLUSH),
         .resource_id = GPU_RESOURCE_ID, .rectangle = rectangle };
-    return command_sync(sizeof(gpu.command.flush));
+    const int rc = command_sync(sizeof(gpu.command.flush));
+    spinlock_release(&gpu_lock);
+    return rc;
 }
 
 uint32_t *gpu_framebuffer(void) { return gpu.framebuffer; }
-int gpu_is_enabled(void) { return gpu.initialized && gpu.state != GPU_DISABLED; }
+int gpu_is_enabled(void) {
+    spinlock_acquire(&gpu_lock);
+    const int enabled = gpu.initialized && gpu.state != GPU_DISABLED;
+    spinlock_release(&gpu_lock);
+    return enabled;
+}
 
 int gpu_init(void) {
     if (!virtio_matches(gpu.registers, VIRTIO_GPU)) return -1;
@@ -299,7 +316,7 @@ int gpu_init(void) {
     return 0;
 }
 
-void gpu_poll(void) {
+static void gpu_poll_locked(void) {
     if (!gpu.initialized || gpu.state == GPU_DISABLED) return;
     if (gpu.state == GPU_IDLE) {
         if (gpu.pending_valid) start_transfer();
@@ -359,4 +376,11 @@ void gpu_poll(void) {
             kernel_diagnostic("gpu", "device-recovered", 0, 0, GPU_WIDTH * GPU_HEIGHT * 4U);
         }
     }
+}
+
+void gpu_poll(void) {
+    if (!gpu.initialized) return;
+    spinlock_acquire(&gpu_lock);
+    gpu_poll_locked();
+    spinlock_release(&gpu_lock);
 }

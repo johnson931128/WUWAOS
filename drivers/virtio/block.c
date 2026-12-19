@@ -2,6 +2,7 @@
 #include "kernel/io/console.h"
 #include "kernel/proc/gate.h"
 #include "kernel/proc/process.h"
+#include "kernel/proc/spinlock.h"
 #include "kernel/io/diagnostic.h"
 #include "syscall_numbers.h"
 #include "arch/riscv/clock.h"
@@ -62,6 +63,7 @@ typedef struct {
     BlockRequest header __attribute__((aligned(16)));
     volatile uint8_t status;
     uint8_t bounce[512] __attribute__((aligned(16)));
+    SpinLock lock;
     KernelGate gate;
     KernelEventSource completion;
     volatile BlockRequestState request_state;
@@ -83,6 +85,7 @@ static unsigned int device_count;
 
 static int init_device(BlockDevice *target, uintptr_t base) {
     volatile uint32_t *device = (volatile uint32_t *)base;
+    spinlock_init(&target->lock, "virtio_blk");
     target->registers = device;
     if (kernel_gate_init(&target->gate) < 0 ||
         event_source_init(&target->completion, 1) < 0) {
@@ -172,7 +175,8 @@ static void begin_reset(BlockDevice *target, long result) {
     __asm__ volatile("fence o, rw" : : : "memory");
 }
 
-static void poll_reset(BlockDevice *target) {
+static void poll_reset_locked(BlockDevice *target, int *notify_out, long *notify_result_out,
+                              int *fail_stop_out) {
     if (target->registers[VIRTIO_STATUS / 4] == 0U) {
         __asm__ volatile("fence iorw, iorw" : : : "memory");
         target->offline = 1;
@@ -180,17 +184,20 @@ static void poll_reset(BlockDevice *target) {
         target->diagnostic_pending = 1;
         target->diagnostic_uncertain = target->operation != BLOCK_OP_READ;
         target->request_state = BLOCK_REQUEST_DONE;
-        event_source_notify(&target->completion, target->request_result);
+        *notify_out = 1;
+        *notify_result_out = target->request_result;
         return;
     }
-    if ((int64_t)(clock_ticks() - target->reset_deadline) >= 0)
-        reset_fail_stop(target);
+    if ((int64_t)(clock_ticks() - target->reset_deadline) >= 0) {
+        *fail_stop_out = 1;
+    }
 }
 
-static void poll_device(BlockDevice *target) {
+static void poll_device_locked(BlockDevice *target, int *notify_out, long *notify_result_out,
+                               int *fail_stop_out) {
     if (target == 0) return;
     if (target->request_state == BLOCK_REQUEST_RESETTING) {
-        poll_reset(target);
+        poll_reset_locked(target, notify_out, notify_result_out, fail_stop_out);
         return;
     }
     if (target->request_state != BLOCK_REQUEST_IN_FLIGHT) return;
@@ -226,7 +233,8 @@ static void poll_device(BlockDevice *target) {
             target->diagnostic_uncertain = target->operation != BLOCK_OP_READ;
         }
         target->request_state = BLOCK_REQUEST_DONE;
-        event_source_notify(&target->completion, target->request_result);
+        *notify_out = 1;
+        *notify_result_out = target->request_result;
         return;
     }
     if ((int64_t)(clock_ticks() - target->deadline) >= 0 &&
@@ -235,17 +243,37 @@ static void poll_device(BlockDevice *target) {
     }
 }
 
+static void poll_device(BlockDevice *target) {
+    if (target == 0 || target->registers == 0) return;
+    int notify = 0, fail_stop = 0;
+    long notify_result = 0;
+    spinlock_acquire(&target->lock);
+    poll_device_locked(target, &notify, &notify_result, &fail_stop);
+    spinlock_release(&target->lock);
+    if (fail_stop) reset_fail_stop(target);
+    if (notify) event_source_notify(&target->completion, notify_result);
+}
+
 /* ACK before PLIC complete; share validation with polling, without sleeping,
  * printing, releasing DMA buffers or switching away from the interrupted task. */
 static int service_block_irq(void *context) {
     BlockDevice *target = context;
+    int notify = 0, fail_stop = 0;
+    long notify_result = 0;
+    spinlock_acquire(&target->lock);
     const uint32_t events = target->registers[VIRTIO_INTERRUPT_STATUS / 4] & 3U;
-    if (!events) return 0;
+    if (!events) {
+        spinlock_release(&target->lock);
+        return 0;
+    }
     target->irq_events |= events;
     __asm__ volatile("fence iorw, iorw" : : : "memory");
     target->registers[VIRTIO_INTERRUPT_ACK / 4] = events;
     __asm__ volatile("fence iorw, iorw" : : : "memory");
-    poll_device(target);
+    poll_device_locked(target, &notify, &notify_result, &fail_stop);
+    spinlock_release(&target->lock);
+    if (fail_stop) reset_fail_stop(target);
+    if (notify) event_source_notify(&target->completion, notify_result);
     return 1;
 }
 
@@ -264,15 +292,21 @@ void block_register_irqs(void) {
 void block_print_stats(void) {
     static const char *states[] = { "idle", "inflight", "resetting", "done" };
     for (unsigned int i = 0; i < device_count; ++i) {
-        const BlockDevice *target = &devices[i];
+        BlockDevice *target = &devices[i];
         if (target != filesystem && target != swap_disk) continue;
+        spinlock_acquire(&target->lock);
+        const BlockRequestState st = target->request_state;
+        const uint64_t sub = target->submitted, comp = target->completed;
+        const uint64_t ioe = target->io_errors, pe = target->protocol_errors;
+        const unsigned off = target->offline;
+        spinlock_release(&target->lock);
         console_puts("Block "); console_puts(target == filesystem ? "WUFS" : "swap");
-        console_puts(" state="); console_puts(states[target->request_state]);
-        console_puts(" submitted="); console_number((long)target->submitted);
-        console_puts(" completed="); console_number((long)target->completed);
-        console_puts(" io_errors="); console_number((long)target->io_errors);
-        console_puts(" protocol_errors="); console_number((long)target->protocol_errors);
-        console_puts(" offline="); console_number(target->offline); console_putc('\n');
+        console_puts(" state="); console_puts(states[st]);
+        console_puts(" submitted="); console_number((long)sub);
+        console_puts(" completed="); console_number((long)comp);
+        console_puts(" io_errors="); console_number((long)ioe);
+        console_puts(" protocol_errors="); console_number((long)pe);
+        console_puts(" offline="); console_number((long)off); console_putc('\n');
     }
 }
 
@@ -281,9 +315,14 @@ void block_poll(void) {
 }
 
 int block_poll_pending(void) {
-    for (unsigned int i = 0; i < device_count; ++i)
-        if (devices[i].request_state == BLOCK_REQUEST_IN_FLIGHT ||
-            devices[i].request_state == BLOCK_REQUEST_RESETTING) return 1;
+    for (unsigned int i = 0; i < device_count; ++i) {
+        if (devices[i].registers == 0) continue;
+        spinlock_acquire(&devices[i].lock);
+        const int pending = devices[i].request_state == BLOCK_REQUEST_IN_FLIGHT ||
+                            devices[i].request_state == BLOCK_REQUEST_RESETTING;
+        spinlock_release(&devices[i].lock);
+        if (pending) return 1;
+    }
     return 0;
 }
 
@@ -303,11 +342,21 @@ static int submit_request(BlockDevice *target, uint32_t sector, const void *buff
         return defer_result;
     }
 
-    /* Request storage and the data DMA target remain owned until collect. */
-    if (target->request_state != BLOCK_REQUEST_IDLE || target->offline) {
+    uint32_t generation;
+    uint64_t sequence;
+    if (event_source_snapshot(&target->completion, &generation, &sequence) < 0) {
         (void)kernel_gate_leave(&target->gate);
         (void)thread_cancel_defer_leave();
-        return target->offline ? ERR_IO : ERR_BUSY;
+        return ERR_IO;
+    }
+    /* Request storage and the data DMA target remain owned until collect. */
+    spinlock_acquire(&target->lock);
+    if (target->request_state != BLOCK_REQUEST_IDLE || target->offline) {
+        const int err = target->offline ? ERR_IO : ERR_BUSY;
+        spinlock_release(&target->lock);
+        (void)kernel_gate_leave(&target->gate);
+        (void)thread_cancel_defer_leave();
+        return err;
     }
     if (operation == BLOCK_OP_WRITE) {
         const uint8_t *source = buffer;
@@ -330,13 +379,6 @@ static int submit_request(BlockDevice *target, uint32_t sector, const void *buff
     } else {
         target->descriptor[1] = (VirtqDescriptor){ (uintptr_t)&target->status, 1U, 2U, 0U };
     }
-    uint32_t generation;
-    uint64_t sequence;
-    if (event_source_snapshot(&target->completion, &generation, &sequence) < 0) {
-        (void)kernel_gate_leave(&target->gate);
-        (void)thread_cancel_defer_leave();
-        return ERR_IO;
-    }
     const uint16_t index = target->avail_ring.index;
     target->avail_ring.ring[index % target->length] = 0;
     target->deadline = clock_ticks() + clock_ms_ticks(BLOCK_IO_TIMEOUT_MS);
@@ -346,7 +388,13 @@ static int submit_request(BlockDevice *target, uint32_t sector, const void *buff
     target->avail_ring.index = (uint16_t)(index + 1U);
     __asm__ volatile("fence w, o" : : : "memory");
     target->registers[VIRTIO_QUEUE_NOTIFY / 4] = 0;
-    while (target->request_state != BLOCK_REQUEST_DONE) {
+    spinlock_release(&target->lock);
+
+    for (;;) {
+        spinlock_acquire(&target->lock);
+        const int done = target->request_state == BLOCK_REQUEST_DONE;
+        spinlock_release(&target->lock);
+        if (done) break;
         if (!process_runtime_started() || maintenance) {
             poll_device(target);
             continue;
@@ -369,7 +417,9 @@ static int submit_request(BlockDevice *target, uint32_t sector, const void *buff
         uint8_t *destination = (uint8_t *)buffer;
         for (unsigned int i = 0; i < sizeof(target->bounce); ++i) destination[i] = target->bounce[i];
     }
+    spinlock_acquire(&target->lock);
     target->request_state = BLOCK_REQUEST_IDLE;
+    spinlock_release(&target->lock);
     (void)kernel_gate_leave(&target->gate);
     (void)thread_cancel_defer_leave();
     return result;

@@ -2,6 +2,7 @@
 #include "arch/riscv/clock.h"
 #include "drivers/virtio/gpu.h"
 #include "drivers/virtio/input.h"
+#include "kernel/proc/spinlock.h"
 #include "ui/graphics/primitives.h"
 #include "ui/input/keymap.h"
 #include "ui/assets/font_terminal.h"
@@ -46,6 +47,8 @@ static uint32_t cursor_x, cursor_y, pointer_x = GPU_WIDTH / 2U, pointer_y = GPU_
 static int cursor_visible, mouse_left_down;
 static uint32_t dirty_left, dirty_top, dirty_right, dirty_bottom;
 static int dirty;
+static SpinLock desktop_dirty_lock = SPINLOCK_INIT("desktop_dirty");
+static unsigned desktop_polling;
 static const char *feedback_text;
 static uint64_t feedback_deadline;
 
@@ -54,6 +57,7 @@ static void mark_dirty(uint32_t x, uint32_t y, uint32_t width, uint32_t height) 
     uint32_t right = x + width, bottom = y + height;
     if (right > GPU_WIDTH) right = GPU_WIDTH;
     if (bottom > GPU_HEIGHT) bottom = GPU_HEIGHT;
+    spinlock_acquire(&desktop_dirty_lock);
     if (!dirty) {
         dirty_left = x; dirty_top = y; dirty_right = right; dirty_bottom = bottom; dirty = 1;
     } else {
@@ -62,6 +66,7 @@ static void mark_dirty(uint32_t x, uint32_t y, uint32_t width, uint32_t height) 
         if (right > dirty_right) dirty_right = right;
         if (bottom > dirty_bottom) dirty_bottom = bottom;
     }
+    spinlock_release(&desktop_dirty_lock);
 }
 
 static void mark_window_dirty(const DesktopWindow *window) {
@@ -345,8 +350,12 @@ static void handle_message(const InputMessage *message) {
 }
 
 void desktop_poll(void) {
+    if (__atomic_exchange_n(&desktop_polling, 1U, __ATOMIC_ACQUIRE) != 0) return;
     gpu_poll();
-    if (!gpu_is_enabled()) return;
+    if (!gpu_is_enabled()) {
+        __atomic_store_n(&desktop_polling, 0U, __ATOMIC_RELEASE);
+        return;
+    }
     input_poll();
     InputMessage message;
     while (input_next_message(&message)) handle_message(&message);
@@ -366,7 +375,13 @@ void desktop_poll(void) {
         mark_dirty(cursor_x, cursor_y, CURSOR_WIDTH, CURSOR_HEIGHT);
         mark_dirty(pointer_x, pointer_y, CURSOR_WIDTH, CURSOR_HEIGHT);
     }
-    if (!dirty) return;
+    spinlock_acquire(&desktop_dirty_lock);
+    const int has_dirty = dirty;
+    spinlock_release(&desktop_dirty_lock);
+    if (!has_dirty) {
+        __atomic_store_n(&desktop_polling, 0U, __ATOMIC_RELEASE);
+        return;
+    }
     restore_pointer();
     draw_scene(gpu_framebuffer());
     cursor_x = pointer_x; cursor_y = pointer_y;
@@ -374,10 +389,13 @@ void desktop_poll(void) {
         draw_pointer();
         mark_dirty(cursor_x, cursor_y, CURSOR_WIDTH, CURSOR_HEIGHT);
     }
+    spinlock_acquire(&desktop_dirty_lock);
     const uint32_t x = dirty_left, y = dirty_top;
     const uint32_t width = dirty_right - dirty_left, height = dirty_bottom - dirty_top;
     dirty = 0;
+    spinlock_release(&desktop_dirty_lock);
     (void)gpu_present(x, y, width, height);
+    __atomic_store_n(&desktop_polling, 0U, __ATOMIC_RELEASE);
 }
 
 int desktop_event_source_active(void) { return cursor_visible && gpu_is_enabled(); }
