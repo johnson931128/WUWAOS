@@ -16,7 +16,9 @@
 extern void trap_entry(void);
 static uint64_t kernel_preemptions;
 
-uint64_t trap_kernel_preemptions(void) { return kernel_preemptions; }
+uint64_t trap_kernel_preemptions(void) {
+    return __atomic_load_n(&kernel_preemptions, __ATOMIC_RELAXED);
+}
 
 void trap_preemption_point(void) {
     Thread *thread = thread_current();
@@ -24,43 +26,6 @@ void trap_preemption_point(void) {
         thread->cancel_defer_depth || thread->kill_pending) return;
     /* Only this instruction window accepts an S-mode interrupt. */
     __asm__ volatile("csrsi sstatus, 2\nnop\ncsrci sstatus, 2" : : : "memory");
-}
-
-static BklPathKind classify_syscall(uint64_t nr) {
-    switch (nr) {
-    case SYS_READ:
-    case SYS_WRITE:
-    case SYS_OPEN:
-    case SYS_CLOSE:
-    case SYS_DUP:
-    case SYS_DUP2:
-    case SYS_PIPE:
-    case SYS_FSTAT:
-    case SYS_IS_CONSOLE:
-    case SYS_CONSOLE_MODE:
-    case SYS_CONSOLE_POLL:
-        return BKL_PATH_IO;
-    case SYS_SBRK:
-    case SYS_VMSTAT:
-        return BKL_PATH_VM;
-    case SYS_FS_LIST:
-    case SYS_FS_MKDIR:
-    case SYS_FS_TOUCH:
-    case SYS_FS_READ:
-    case SYS_FS_WRITE:
-    case SYS_FS_REMOVE:
-    case SYS_FS_COPY:
-    case SYS_CHDIR:
-    case SYS_GETCWD:
-    case SYS_FS_REMOVE_TREE:
-    case SYS_SYNC:
-    case SYS_FS_REPLACE:
-    case SYS_FS_LINK:
-    case SYS_MKNOD:
-        return BKL_PATH_FS;
-    default:
-        return BKL_PATH_PROC;
-    }
 }
 
 void trap_init(void) {
@@ -109,10 +74,7 @@ TrapFrame *trap_handler(TrapFrame *frame) {
         kernel_idle();
     }
     if (frame->scause == SUPERVISOR_EXTERNAL) {
-        if (from_user) {
-            kernel_lock_set_path(BKL_PATH_IRQ);
-            thread_kernel_call_enter();
-        }
+        if (from_user) thread_kernel_call_enter();
         irq_dispatch();
         if (!from_user) return frame;
         TrapFrame *resume = thread_resume();
@@ -121,12 +83,11 @@ TrapFrame *trap_handler(TrapFrame *frame) {
     }
     if (!from_user && frame->scause == SUPERVISOR_TIMER) {
         timer_interrupt();
-        ++kernel_preemptions;
+        __atomic_fetch_add(&kernel_preemptions, 1, __ATOMIC_RELAXED);
         thread_preempt();
         return frame;
     }
     if (from_user && frame->scause == SUPERVISOR_TIMER) {
-        kernel_lock_set_path(BKL_PATH_TIMER);
         thread_kernel_call_enter();
         timer_interrupt();
         thread_preempt();
@@ -135,9 +96,8 @@ TrapFrame *trap_handler(TrapFrame *frame) {
         return resume;
     }
     if (from_user && frame->scause == USER_ECALL) {
-        kernel_lock_set_path(classify_syscall(frame->registers[17]));
-        /* A remote hart can request exit before this hart acquires the kernel
-         * lock. Do not let the cancelled thread start a new blocking syscall. */
+        /* A remote hart can request exit before this hart enters the syscall.
+         * Do not let the cancelled thread start a new blocking syscall. */
         if (thread_current()->kill_pending) process_exit(-9);
         thread_kernel_call_enter();
         frame->sepc += 4; /* ECALL is a 32-bit instruction. */
@@ -148,7 +108,6 @@ TrapFrame *trap_handler(TrapFrame *frame) {
         return resume;
     }
     if (from_user && (frame->scause == 12 || frame->scause == 13 || frame->scause == 15)) {
-        kernel_lock_set_path(BKL_PATH_FAULT);
         thread_kernel_call_enter();
         const int error = vm_handle_fault(process_current()->page_table, frame->stval, frame->scause, frame->sepc);
         if (error == 0) {

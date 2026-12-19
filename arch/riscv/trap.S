@@ -64,8 +64,7 @@ trap_entry:
     ld tp, TF_SIZE(sp)
     mv a0, sp
     call trap_try_identity
-    bnez a0, 6f   # No lock acquired: skip the paired release.
-    call kernel_lock_acquire
+    bnez a0, 6f
 5:
     mv a0, sp
     call trap_handler
@@ -77,11 +76,6 @@ trap_entry:
 user_enter:
     mv sp, a0
 trap_restore:
-    # Returning to U-mode permits other harts to enter the kernel.
-    ld t0, TF_SSTATUS(sp)
-    andi t0, t0, 256
-    bnez t0, 6f
-    call kernel_lock_release
 6:
     ld t0, TF_SEPC(sp)
     csrw sepc, t0

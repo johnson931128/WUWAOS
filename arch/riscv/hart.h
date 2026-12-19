@@ -16,23 +16,7 @@ static inline unsigned hart_id(void) {
 #endif
 }
 
-typedef enum {
-    BKL_PATH_OTHER = 0,
-    BKL_PATH_PROC,
-    BKL_PATH_IO,
-    BKL_PATH_VM,
-    BKL_PATH_FS,
-    BKL_PATH_FAULT,
-    BKL_PATH_TIMER,
-    BKL_PATH_IRQ,
-    BKL_PATH_COUNT
-} BklPathKind;
-
 void hart_start_others(const Fdt *tree);
-void kernel_lock_acquire(void);
-void kernel_lock_release(void);
-int kernel_lock_held(void);
-void kernel_lock_set_path(BklPathKind kind);
 void kernel_lock_print_stats(void);
 void hart_spinlock_enter(void);
 void hart_spinlock_leave(void);

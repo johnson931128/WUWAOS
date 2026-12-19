@@ -1696,10 +1696,8 @@ static _Noreturn void scheduler_loop(void) {
 
         if (hart_online_mask() & (hart_online_mask() - 1)) {
             timer_start_deadline(smp_deadline);
-            kernel_lock_release();
             __asm__ volatile("wfi" : : : "memory");
             scheduler_balance_idle(hart_id());
-            kernel_lock_acquire();
             timer_stop();
             continue;
         }
