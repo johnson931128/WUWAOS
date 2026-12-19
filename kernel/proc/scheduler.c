@@ -1,10 +1,11 @@
 #include "kernel/proc/scheduler.h"
+#include "kernel/proc/spinlock.h"
 #include "kernel/io/console.h"
 #include "arch/riscv/hart.h"
 #include "arch/riscv/timer.h"
 
 typedef struct {
-    _Alignas(64) unsigned locked;
+    SpinLock lock;
     Thread *head, *tail;
     size_t count;
     unsigned long steals;
@@ -13,20 +14,9 @@ typedef struct {
 static ReadyQueue queues[HART_LIMIT];
 static unsigned placement;
 
-static int try_lock(ReadyQueue *q) {
-    unsigned expected = 0;
-    return __atomic_compare_exchange_n(&q->locked, &expected, 1U, 0,
-                                       __ATOMIC_ACQUIRE, __ATOMIC_RELAXED);
-}
-
-static void lock(ReadyQueue *q) {
-    while (__atomic_exchange_n(&q->locked, 1U, __ATOMIC_ACQUIRE))
-        while (__atomic_load_n(&q->locked, __ATOMIC_RELAXED)) {}
-}
-
-static void unlock(ReadyQueue *q) {
-    __atomic_store_n(&q->locked, 0U, __ATOMIC_RELEASE);
-}
+static int try_lock(ReadyQueue *q) { return spinlock_try_acquire(&q->lock); }
+static void lock(ReadyQueue *q) { spinlock_acquire(&q->lock); }
+static void unlock(ReadyQueue *q) { spinlock_release(&q->lock); }
 
 /* Cold paths need a consistent snapshot even during out-of-BKL migration. */
 static void lock_all(void) {
@@ -38,7 +28,10 @@ static void unlock_all(void) {
 }
 
 void scheduler_init(void) {
-    for (unsigned i = 0; i < HART_LIMIT; ++i) queues[i] = (ReadyQueue){0};
+    for (unsigned i = 0; i < HART_LIMIT; ++i) {
+        queues[i] = (ReadyQueue){0};
+        spinlock_init(&queues[i].lock, "ready_queue");
+    }
     placement = hart_id();
 }
 

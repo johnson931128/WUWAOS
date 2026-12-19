@@ -10,6 +10,7 @@ import tempfile
 from qemu_guest import Guest, ROOT, require_qemu, run_host_tool
 
 LOCK_RE = re.compile(r'Kernel lock: acquires=(\d+) contentions=(\d+) wait_us=(\d+)')
+PATHS_RE = re.compile(r'Kernel lock paths \(count/hold_us\):(.+)')
 RESULT_RE = re.compile(
     r'BKL BENCH RESULT threads=(\d+) iters=(\d+) total_calls=(\d+) ticks=(\d+)'
 )
@@ -22,10 +23,29 @@ def parse_lock_stats(text):
     return tuple(map(int, match.groups()))
 
 
+def parse_lock_paths(text):
+    match = PATHS_RE.search(text)
+    if not match:
+        return {}
+    result = {}
+    for token in match.group(1).strip().split():
+        name, vals = token.split('=')
+        cnt, us = vals.split('/')
+        result[name] = (int(cnt), int(us))
+    return result
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--iters', type=int, default=20000, help='getpid() calls per worker thread')
+    parser.add_argument('--iters', type=int, default=20000, help='operations per worker')
     parser.add_argument('--harts', type=int, nargs='+', default=[1, 2, 3, 4], help='hart counts to test')
+    parser.add_argument(
+        '--mode',
+        choices=['getpid', 'yield', 'pipe', 'fault'],
+        default='getpid',
+        help='workload mode to measure',
+    )
+    parser.add_argument('--show-paths', action='store_true', help='print per-path BKL count/hold_us delta')
     args = parser.parse_args()
 
     qemu = require_qemu()
@@ -56,13 +76,17 @@ def main():
         guest = Guest(qemu, folder, disk, swap, f'bkl-{harts}', flash=False, harts=harts)
         try:
             guest.shell('trace off')
-            before = parse_lock_stats(guest.shell('ps', 'Kernel lock:'))
+            before_text = guest.shell('ps', 'Kernel lock:')
+            before = parse_lock_stats(before_text)
+            before_paths = parse_lock_paths(before_text)
             out = guest.shell(
-                f'run /bin/bkl-bench.elf {harts} {args.iters}',
+                f'run /bin/bkl-bench.elf {harts} {args.iters} {args.mode}',
                 'BKL BENCH RESULT',
                 timeout=90,
             )
-            after = parse_lock_stats(guest.shell('ps', 'Kernel lock:'))
+            after_text = guest.shell('ps', 'Kernel lock:')
+            after = parse_lock_stats(after_text)
+            after_paths = parse_lock_paths(after_text)
         finally:
             guest.close()
 
@@ -82,6 +106,13 @@ def main():
             f'{contend_pct:8.1f}% {wait_us / 1000.0:9.2f}',
             flush=True,
         )
+        if args.show_paths and after_paths:
+            parts = []
+            for name, (cnt, us) in after_paths.items():
+                bcnt, bus = before_paths.get(name, (0, 0))
+                if cnt - bcnt > 0:
+                    parts.append(f'{name}={cnt - bcnt}/{us - bus}us')
+            print('  paths:', ' '.join(parts), flush=True)
 
 
 if __name__ == '__main__':

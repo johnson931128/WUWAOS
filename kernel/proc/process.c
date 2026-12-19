@@ -106,8 +106,8 @@ static void suspend_current(void) {
     Thread *thread = thread_current();
     uintptr_t status;
     __asm__ volatile("csrr %0, sstatus" : "=r"(status));
-    if ((status & (1UL << 1)) || thread->state == THREAD_RUNNING) {
-        console_puts("[context] Switch requires SIE=0 and a non-Running thread\n");
+    if ((status & (1UL << 1)) || thread->state == THREAD_RUNNING || hart_spinlock_depth() != 0) {
+        console_puts("[context] Switch requires SIE=0, spinlock_depth=0 and a non-Running thread\n");
         kernel_idle();
     }
     timer_stop();
