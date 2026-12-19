@@ -28,6 +28,7 @@ typedef struct ProcessControlBlock {
     unsigned image_changing : 1;
     unsigned cwd_changing : 1;
     unsigned wait_claimed : 1;
+    unsigned finalizing : 1;
     long wait_claim_tid;
 } Process;
 

@@ -1,6 +1,7 @@
 #include "kernel/proc/thread.h"
 #include "arch/riscv/hart.h"
 #include "kernel/proc/process.h"
+#include "kernel/proc/spinlock.h"
 #include "kernel/mm/vm.h"
 #include "kernel/io/console.h"
 #include "syscall_numbers.h"
@@ -14,6 +15,11 @@ static unsigned char kernel_stacks[THREAD_LIMIT][THREAD_STACK_REGION_SIZE]
     __attribute__((aligned(PAGE_SIZE)));
 static Thread *current[HART_LIMIT];
 static long next_tid = 1;
+static SpinLock proc_lock = SPINLOCK_INIT("proc");
+
+void proc_lock_acquire(void) { spinlock_acquire(&proc_lock); }
+void proc_lock_release(void) { spinlock_release(&proc_lock); }
+int proc_lock_held(void) { return spinlock_held(&proc_lock); }
 
 static _Noreturn void thread_panic(const char *message) {
     console_puts("[thread] "); console_puts(message); console_putc('\n');
@@ -28,16 +34,26 @@ const char *thread_state_name(ThreadState state) {
 int thread_cancel_defer_enter(void) {
     Thread *thread = thread_current_or_null();
     if (!thread) return 0;
-    if (thread->cancel_defer_depth == UINT_MAX) return ERR_INVALID;
+    proc_lock_acquire();
+    if (thread->cancel_defer_depth == UINT_MAX) {
+        proc_lock_release();
+        return ERR_INVALID;
+    }
     ++thread->cancel_defer_depth;
+    proc_lock_release();
     return 0;
 }
 
 int thread_cancel_defer_leave(void) {
     Thread *thread = thread_current_or_null();
     if (!thread) return 0;
-    if (!thread->cancel_defer_depth) return ERR_INVALID;
+    proc_lock_acquire();
+    if (!thread->cancel_defer_depth) {
+        proc_lock_release();
+        return ERR_INVALID;
+    }
     --thread->cancel_defer_depth;
+    proc_lock_release();
     return 0;
 }
 

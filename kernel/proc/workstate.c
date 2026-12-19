@@ -7,12 +7,12 @@
 
 static uint64_t busy_ticks;
 
-void workstate_init(void) { busy_ticks = 0; }
+void workstate_init(void) { __atomic_store_n(&busy_ticks, 0, __ATOMIC_RELAXED); }
 void workstate_dispatch(Thread *thread) { thread->run_started = clock_ticks(); }
 void workstate_pause(Thread *thread) {
     const uint64_t elapsed = clock_ticks() - thread->run_started;
     thread->cpu_ticks += elapsed;
-    busy_ticks += elapsed; /* Keep exited/reaped processes in the system total. */
+    __atomic_fetch_add(&busy_ticks, elapsed, __ATOMIC_RELAXED); /* Keep exited/reaped processes in the system total. */
 }
 
 static void copy_label(char *to, const char *from, size_t capacity) {
@@ -28,10 +28,9 @@ long workstate_snapshot(uintptr_t address, size_t length) {
     int scope_error = vm_scope_enter();
     if (scope_error < 0) return scope_error;
     WorkstateSnapshot snapshot = {0};
+    uintptr_t page_tables[PROCESS_LIMIT] = {0};
     snapshot.version = WORKSTATE_VERSION;
-    snapshot.ticks = clock_ticks();
     snapshot.timebase_hz = CLOCK_TIMEBASE_HZ;
-    snapshot.busy_ticks = busy_ticks;
     snapshot.ram_bytes = RAM_END - RAM_BASE;
     snapshot.page_bytes = PAGE_SIZE;
     size_t free_pages, pool_pages;
@@ -40,10 +39,16 @@ long workstate_snapshot(uintptr_t address, size_t length) {
     snapshot.reserved_bytes = snapshot.ram_bytes - pool_pages * PAGE_SIZE;
     snapshot.swap_used_pages = swap_used();
     snapshot.swap_total_pages = swap_total();
+
+    proc_lock_acquire();
+    snapshot.ticks = clock_ticks();
+    snapshot.busy_ticks = __atomic_load_n(&busy_ticks, __ATOMIC_RELAXED);
     for (int i = 0; i < PROCESS_LIMIT; ++i) {
         const Process *process = process_slot(i);
         if (process->state == PROCESS_UNUSED) continue;
-        WorkstateProcess *row = &snapshot.processes[snapshot.count++];
+        const size_t idx = snapshot.count++;
+        WorkstateProcess *row = &snapshot.processes[idx];
+        page_tables[idx] = process->page_table;
         row->pid = process->pid;
         row->parent_pid = process->parent_pid;
         copy_label(row->name, process_name(process), sizeof(row->name));
@@ -60,12 +65,16 @@ long workstate_snapshot(uintptr_t address, size_t length) {
                 snapshot.busy_ticks += pending;
             }
         }
+    }
+    proc_lock_release();
+
+    for (size_t i = 0; i < snapshot.count; ++i) {
         VmUsage usage;
-        const int usage_error = vm_get_usage(process->page_table, &usage);
+        const int usage_error = vm_get_usage(page_tables[i], &usage);
         if (usage_error < 0) { (void)vm_scope_leave(); return usage_error; }
-        row->resident_pages = usage.resident_pages;
-        row->swapped_pages = usage.swapped_pages;
-        row->heap_bytes = usage.heap_bytes;
+        snapshot.processes[i].resident_pages = usage.resident_pages;
+        snapshot.processes[i].swapped_pages = usage.swapped_pages;
+        snapshot.processes[i].heap_bytes = usage.heap_bytes;
     }
     const int leave_error = vm_scope_leave();
     if (leave_error < 0) return leave_error;

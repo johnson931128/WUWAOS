@@ -22,21 +22,28 @@ static void thread_gate_released(Thread *thread) {
     --thread->internal_gate_depth;
 }
 
-int kernel_gate_init(KernelGate *gate) {
+static int kernel_gate_init_locked(KernelGate *gate) {
     if (!gate) return ERR_INVALID;
     if (gate->initialized) return 0;
     if (gate->owner || gate->depth) return ERR_INVALID;
-    if (event_source_init(&gate->event, 1) < 0) return ERR_INVALID;
+    if (event_source_init_locked(&gate->event, 1) < 0) return ERR_INVALID;
     gate->initialized = 1;
     return 0;
+}
+
+int kernel_gate_init(KernelGate *gate) {
+    proc_lock_acquire();
+    const int result = kernel_gate_init_locked(gate);
+    proc_lock_release();
+    return result;
 }
 
 static int owner_matches(const KernelGate *gate, const Thread *thread) {
     return gate->owner == thread && gate->owner_tid == (thread ? thread->tid : 0);
 }
 
-int kernel_gate_try_enter(KernelGate *gate) {
-    if (kernel_gate_init(gate) < 0) return ERR_INVALID;
+static int kernel_gate_try_enter_locked(KernelGate *gate) {
+    if (kernel_gate_init_locked(gate) < 0) return ERR_INVALID;
     Thread *thread = thread_current_or_null();
     if (thread && thread->kill_pending && !thread->cancel_defer_depth) return ERR_INTERRUPTED;
     if (gate->depth) {
@@ -51,30 +58,50 @@ int kernel_gate_try_enter(KernelGate *gate) {
     return 0;
 }
 
+int kernel_gate_try_enter(KernelGate *gate) {
+    proc_lock_acquire();
+    const int result = kernel_gate_try_enter_locked(gate);
+    proc_lock_release();
+    return result;
+}
+
 int kernel_gate_enter(KernelGate *gate) {
     for (;;) {
-        const int result = kernel_gate_try_enter(gate);
-        if (result != ERR_BUSY) return result;
+        uint32_t generation = 0;
+        uint64_t sequence = 0;
+        proc_lock_acquire();
+        const int result = kernel_gate_try_enter_locked(gate);
+        if (result != ERR_BUSY) {
+            proc_lock_release();
+            return result;
+        }
+        const int snap_error = event_source_snapshot_locked(&gate->event, &generation, &sequence);
+        proc_lock_release();
         if (!thread_wait_allowed()) return ERR_BUSY;
-        uint32_t generation;
-        uint64_t sequence;
-        if (event_source_snapshot(&gate->event, &generation, &sequence) < 0) return ERR_IO;
-        if (gate->depth == 0) continue;
+        if (snap_error < 0) return ERR_IO;
         const long wait = thread_wait_event(&gate->event, generation, sequence, 0, ERR_TIMED_OUT);
         if (wait < 0) return wait;
     }
 }
 
 int kernel_gate_leave(KernelGate *gate) {
-    if (!gate || !gate->initialized) return ERR_INVALID;
+    proc_lock_acquire();
+    if (!gate || !gate->initialized) {
+        proc_lock_release();
+        return ERR_INVALID;
+    }
     Thread *thread = thread_current_or_null();
-    if (!gate->depth || !owner_matches(gate, thread)) return ERR_INVALID;
+    if (!gate->depth || !owner_matches(gate, thread)) {
+        proc_lock_release();
+        return ERR_INVALID;
+    }
     --gate->depth;
     thread_gate_released(thread);
     if (gate->depth == 0) {
         gate->owner = 0;
         gate->owner_tid = 0;
-        event_source_notify(&gate->event, 0);
+        event_source_notify_locked(&gate->event, 0);
     }
+    proc_lock_release();
     return 0;
 }

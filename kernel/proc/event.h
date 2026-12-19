@@ -23,9 +23,14 @@ typedef struct {
 
 /* Source storage must remain valid while registered; close wakes waiters before reuse. */
 int event_source_init(KernelEventSource *source, uint32_t generation);
+int event_source_init_locked(KernelEventSource *source, uint32_t generation);
 int event_source_snapshot(const KernelEventSource *source, uint32_t *generation,
                          uint64_t *sequence);
+int event_source_snapshot_locked(const KernelEventSource *source, uint32_t *generation,
+                                 uint64_t *sequence);
 void event_source_notify(KernelEventSource *source, long result);
+void event_source_notify_locked(KernelEventSource *source, long result);
 void event_source_close(KernelEventSource *source, long result);
+void event_source_close_locked(KernelEventSource *source, long result);
 
 #endif

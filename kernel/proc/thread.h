@@ -25,6 +25,7 @@ typedef struct ThreadControlBlock {
     uint64_t dispatches, preemptions, cpu_ticks, run_started;
     struct ThreadControlBlock *sync_next;
     long sync_wait_handle;
+    unsigned sync_woken : 1;
     /* Separate links for the retained standalone mutex prototype. */
     struct KernelMutex *kernel_locks, *kernel_waiting;
     struct ThreadControlBlock *kernel_wait_next;
@@ -45,6 +46,11 @@ typedef struct ThreadControlBlock {
     unsigned cancel_defer_depth, internal_gate_depth;
     TtyId console_route_tty;
 } Thread;
+
+/* Global process/thread/event/gate lock; held across context_switch handoff. */
+void proc_lock_acquire(void);
+void proc_lock_release(void);
+int proc_lock_held(void);
 
 /* TCB storage and lifecycle; user create/join/exit ABI is implemented below. */
 void thread_init(void);

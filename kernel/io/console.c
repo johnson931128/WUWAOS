@@ -21,7 +21,7 @@ void console_set_route_tty(TtyId id, long owner_pid) {
 }
 
 void console_putc(char character) {
-    Thread *thread = thread_current_or_null();
+    Thread *thread = hart_spinlock_depth() == 0 ? thread_current_or_null() : 0;
     if (thread && thread->console_route_tty != TTY_ID_INVALID) {
         const unsigned char byte = (unsigned char)character;
         (void)tty_output_write(thread->console_route_tty, &byte, 1);
@@ -37,7 +37,7 @@ void console_putc(char character) {
 }
 
 void console_puts(const char *text) {
-    Thread *thread = thread_current_or_null();
+    Thread *thread = hart_spinlock_depth() == 0 ? thread_current_or_null() : 0;
     if (thread && thread->console_route_tty != TTY_ID_INVALID) {
         while (*text != '\0') {
             console_putc(*text++);
