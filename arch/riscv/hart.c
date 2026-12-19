@@ -50,12 +50,16 @@ unsigned long hart_online_mask(void) {
     return __atomic_load_n(&online_mask, __ATOMIC_ACQUIRE);
 }
 
-void hart_invalidate_remote_tlbs(void) {
-    unsigned long remote = hart_online_mask() & ~(1UL << hart_id());
+void hart_invalidate_remote_tlbs_mask(unsigned long remote_mask) {
+    unsigned long remote = remote_mask & hart_online_mask() & ~(1UL << hart_id());
     if (remote && sbi_remote_sfence(remote) != 0) {
         console_puts("[smp] SBI remote SFENCE failed\n");
         kernel_idle();
     }
+}
+
+void hart_invalidate_remote_tlbs(void) {
+    hart_invalidate_remote_tlbs_mask(hart_online_mask());
 }
 
 void hart_start_others(const Fdt *tree) {

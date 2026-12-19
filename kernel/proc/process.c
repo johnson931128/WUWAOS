@@ -1632,15 +1632,21 @@ long process_pipeline(uintptr_t result_address) {
 }
 
 TrapFrame *thread_resume(void) {
-    vm_use_kernel();
-    process_poll_sources();
-    proc_lock_acquire();
-    if (thread_current()->state != THREAD_RUNNING) suspend_locked();
-    const uintptr_t root = thread_current()->process->page_table;
-    TrapFrame *frame = thread_current()->frame;
-    proc_lock_release();
-    vm_enable(root);
-    return frame;
+    if (!irq_enabled() || process_ui_event_active() || block_poll_pending()) {
+        process_poll_sources();
+    }
+    Thread *thread = thread_current();
+    if (__atomic_load_n(&thread->state, __ATOMIC_ACQUIRE) != THREAD_RUNNING) {
+        vm_use_kernel();
+        proc_lock_acquire();
+        if (thread->state != THREAD_RUNNING) suspend_locked();
+        const uintptr_t root = thread->process->page_table;
+        TrapFrame *frame = thread->frame;
+        proc_lock_release();
+        vm_enable(root);
+        return frame;
+    }
+    return thread->frame;
 }
 
 static void reap_orphan_zombies(void) {

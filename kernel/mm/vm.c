@@ -7,7 +7,7 @@
 #include "kernel/mm/swap.h"
 #include "kernel/proc/gate.h"
 #include "kernel/proc/process.h"
-#include "syscall_numbers.h"
+#include "kernel/proc/spinlock.h"
 
 #define PTE_V (1UL << 0)
 #define PTE_R (1UL << 1)
@@ -38,6 +38,7 @@ typedef struct {
     int dirty;
 } VmPage;
 typedef struct {
+    SpinLock lock;
     uintptr_t root, heap_end;
     long program;
     size_t faults;
@@ -58,6 +59,10 @@ static size_t kernel_guard_count;
 static size_t mmio_count, resident, frame_limit = VM_DEFAULT_FRAMES;
 static uint64_t next_arrival;
 static KernelGate vm_gate;
+static unsigned vm_fast_active;
+static unsigned vm_global_exclusive;
+static unsigned vm_global_depth;
+static uintptr_t hart_active_root[HART_LIMIT];
 static const VmSpace *fork_source; /* Excluded from eviction until fork preparation ends. */
 static struct {
     size_t faults, soft_loads, images, zeroes, ins, outs, drops, invalid, io_errors, copies;
@@ -102,6 +107,35 @@ static void release_frame(uintptr_t physical) {
 static void flush(void) {
     __asm__ volatile("fence rw, rw\nsfence.vma zero, zero" : : : "memory");
     hart_invalidate_remote_tlbs();
+}
+
+static void flush_space(uintptr_t root) {
+    __asm__ volatile("fence rw, rw\nsfence.vma zero, zero" : : : "memory");
+    const unsigned self = hart_id();
+    const unsigned long online = hart_online_mask();
+    unsigned long remote = 0;
+    for (unsigned h = 0; h < HART_LIMIT; ++h) {
+        if (h == self || !(online & (1UL << h))) continue;
+        if (__atomic_load_n(&hart_active_root[h], __ATOMIC_SEQ_CST) == root) {
+            remote |= (1UL << h);
+        }
+    }
+    if (remote) hart_invalidate_remote_tlbs_mask(remote);
+}
+
+static uint64_t *vm_walk_noevict(uintptr_t root, uintptr_t address) {
+    if (root == 0 || address >= USER_LIMIT) return 0;
+    uint64_t *table = (uint64_t *)root;
+    for (int level = 2; level > 0; --level) {
+        uint64_t *entry = &table[(address >> (12 + 9 * level)) & 511];
+        if ((*entry & PTE_V) == 0) {
+            const uintptr_t child = page_alloc();
+            if (child == 0) return 0;
+            *entry = ((child >> 12) << 10) | PTE_V;
+        } else if (*entry & PTE_LEAF) return 0;
+        table = (uint64_t *)(((*entry) >> 10) << 12);
+    }
+    return &table[(address >> 12) & 511];
 }
 static uint64_t table_entry(uintptr_t table) { return ((table >> 12) << 10) | PTE_V; }
 static uintptr_t entry_address(uint64_t entry) { return (entry >> 10) << 12; }
@@ -462,6 +496,8 @@ void vm_map_mmio(uintptr_t base) {
 }
 
 void vm_enable(uintptr_t root) {
+    const unsigned id = hart_id();
+    if (id < HART_LIMIT) __atomic_store_n(&hart_active_root[id], root, __ATOMIC_SEQ_CST);
     const uint64_t satp = (8UL << 60) | (root >> 12);
     __asm__ volatile("csrw satp, %0\nsfence.vma zero, zero\nfence.i" : : "r"(satp) : "memory");
 }
@@ -496,6 +532,7 @@ int vm_is_kernel_guard(uintptr_t address) {
 }
 
 void vm_init(const void *fdt) {
+    for (size_t i = 0; i < PROCESS_LIMIT + 1; ++i) spinlock_init(&spaces[i].lock, "vm_space");
     for (long program = 0; program <= PROGRAM_WORKSTATE; ++program) {
         const unsigned char *image;
         size_t size;
@@ -530,7 +567,7 @@ static void release_page(VmSpace *space, size_t index) {
         uint64_t *entry = vm_walk(space->root, page_address(index), 0);
         if (entry == 0) vm_panic("Missing resident PTE");
         *entry = 0;
-        flush();
+        flush_space(space->root);
         release_frame(page->physical);
     }
     if (page->slot) swap_free(page->slot);
@@ -569,6 +606,7 @@ static uintptr_t vm_create_impl(long program) {
     if (space == 0) return 0;
     unsigned char *bytes = (unsigned char *)space;
     for (size_t i = 0; i < sizeof(*space); ++i) bytes[i] = 0;
+    spinlock_init(&space->lock, "vm_space");
     const uintptr_t root = table_alloc();
     if (root == 0) return 0;
     space->root = root;
@@ -702,10 +740,10 @@ static long vm_sbrk_impl(uintptr_t root, long increment) {
     return (long)old;
 }
 
-static int accessible(uintptr_t root, uintptr_t address, size_t length, uint64_t permission) {
+static int accessible_space(const VmSpace *space, uintptr_t address, size_t length, uint64_t permission) {
     if (length == 0) return 1;
     if (length - 1 > UINTPTR_MAX - address) return 0;
-    VmSpace *space = find_space(root);
+    if (space == 0) return 0;
     const uintptr_t last = address + length - 1;
     for (;;) {
         const int index = page_index(space, address);
@@ -713,6 +751,10 @@ static int accessible(uintptr_t root, uintptr_t address, size_t length, uint64_t
         if ((address >> 12) == (last >> 12)) return 1;
         address = (address & ~(PAGE_SIZE - 1)) + PAGE_SIZE;
     }
+}
+
+static int accessible(uintptr_t root, uintptr_t address, size_t length, uint64_t permission) {
+    return accessible_space(find_space(root), address, length, permission);
 }
 static int user_readable_impl(uintptr_t root, uintptr_t address, size_t length) { return accessible(root, address, length, PTE_R); }
 static int user_writable_impl(uintptr_t root, uintptr_t address, size_t length) { return accessible(root, address, length, PTE_R | PTE_W); }
@@ -803,8 +845,60 @@ static void vm_get_usage_impl(uintptr_t root, VmUsage *usage) {
     usage->heap_bytes = space->heap_end - USER_HEAP_BASE;
 }
 
-int vm_scope_enter(void) { return kernel_gate_enter(&vm_gate); }
-int vm_scope_leave(void) { return kernel_gate_leave(&vm_gate); }
+int vm_scope_enter(void) {
+    const int error = kernel_gate_enter(&vm_gate);
+    if (error < 0) return error;
+    if (vm_global_depth++ == 0) {
+        __atomic_store_n(&vm_global_exclusive, 1U, __ATOMIC_SEQ_CST);
+        while (__atomic_load_n(&vm_fast_active, __ATOMIC_ACQUIRE) != 0) {}
+    }
+    return 0;
+}
+
+static int vm_scope_try_enter(void) {
+    const int error = kernel_gate_try_enter(&vm_gate);
+    if (error < 0) return error;
+    if (vm_global_depth++ == 0) {
+        __atomic_store_n(&vm_global_exclusive, 1U, __ATOMIC_SEQ_CST);
+        while (__atomic_load_n(&vm_fast_active, __ATOMIC_ACQUIRE) != 0) {}
+    }
+    return 0;
+}
+
+int vm_scope_leave(void) {
+    if (vm_global_depth == 0) vm_panic("VM global depth underflow");
+    if (--vm_global_depth == 0) {
+        __atomic_store_n(&vm_global_exclusive, 0U, __ATOMIC_RELEASE);
+    }
+    return kernel_gate_leave(&vm_gate);
+}
+
+static VmSpace *vm_fast_try_enter(uintptr_t root) {
+    if (!root) return 0;
+    if (__atomic_load_n(&vm_global_exclusive, __ATOMIC_ACQUIRE) != 0) return 0;
+    __atomic_fetch_add(&vm_fast_active, 1U, __ATOMIC_ACQ_REL);
+    if (__atomic_load_n(&vm_global_exclusive, __ATOMIC_ACQUIRE) != 0) {
+        __atomic_fetch_sub(&vm_fast_active, 1U, __ATOMIC_RELEASE);
+        return 0;
+    }
+    VmSpace *space = find_space(root);
+    if (!space) {
+        __atomic_fetch_sub(&vm_fast_active, 1U, __ATOMIC_RELEASE);
+        return 0;
+    }
+    spinlock_acquire(&space->lock);
+    if (space->root != root) {
+        spinlock_release(&space->lock);
+        __atomic_fetch_sub(&vm_fast_active, 1U, __ATOMIC_RELEASE);
+        return 0;
+    }
+    return space;
+}
+
+static void vm_fast_leave(VmSpace *space) {
+    spinlock_release(&space->lock);
+    __atomic_fetch_sub(&vm_fast_active, 1U, __ATOMIC_RELEASE);
+}
 
 uintptr_t vm_create(long program) {
     if (vm_scope_enter() < 0) return 0;
@@ -830,13 +924,70 @@ int vm_destroy(uintptr_t root) {
 
 int vm_try_destroy(uintptr_t root) {
     if (!root) return 0;
-    const int error = kernel_gate_try_enter(&vm_gate);
+    const int error = vm_scope_try_enter();
     if (error < 0) return error;
     vm_destroy_impl(root);
-    return kernel_gate_leave(&vm_gate);
+    return vm_scope_leave();
 }
 
 int vm_handle_fault(uintptr_t root, uintptr_t address, unsigned long cause, uintptr_t pc) {
+    VmSpace *space = vm_fast_try_enter(root);
+    if (space) {
+        const int index = page_index(space, address);
+        const uint64_t needed = cause == 12 ? PTE_X : cause == 13 ? PTE_R : PTE_W;
+        if (index < 0 || (permissions(space, (size_t)index) & needed) != needed) {
+            __atomic_fetch_add(&stats.faults, 1, __ATOMIC_RELAXED);
+            __atomic_fetch_add(&stats.invalid, 1, __ATOMIC_RELAXED);
+            vm_fast_leave(space);
+            return ERR_ADDRESS;
+        }
+        VmPage *page = &space->pages[index];
+        if (page->physical == 0 && page->slot == 0) {
+            size_t current_res = __atomic_load_n(&resident, __ATOMIC_RELAXED);
+            int reserved = 0;
+            while (current_res < frame_limit) {
+                if (__atomic_compare_exchange_n(&resident, &current_res, current_res + 1, 0,
+                                                __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+                    reserved = 1;
+                    break;
+                }
+            }
+            if (reserved) {
+                uint64_t *entry = vm_walk_noevict(space->root, page_address((size_t)index));
+                uintptr_t frame = entry ? page_alloc() : 0;
+                if (entry && frame) {
+                    if ((size_t)index < FIXED_PAGES - 1) {
+                        const unsigned char *image;
+                        size_t size;
+                        image_for(space->program, &image, &size);
+                        const size_t offset = (size_t)index * PAGE_SIZE;
+                        size_t amount = offset < size ? size - offset : 0;
+                        if (amount > PAGE_SIZE) amount = PAGE_SIZE;
+                        for (size_t i = 0; i < amount; ++i)
+                            ((unsigned char *)frame)[i] = image[offset + i];
+                        __atomic_fetch_add(&stats.images, 1, __ATOMIC_RELAXED);
+                    } else {
+                        __atomic_fetch_add(&stats.zeroes, 1, __ATOMIC_RELAXED);
+                    }
+                    *frame_ref(frame) = 1;
+                    page->physical = frame;
+                    page->arrival = __atomic_fetch_add(&next_arrival, 1, __ATOMIC_RELAXED) + 1;
+                    page->dirty = cause == 15 ? 1 : 0;
+                    *entry = ((frame >> 12) << 10) | permissions(space, (size_t)index) |
+                             PTE_V | PTE_A | (cause == 15 ? PTE_D : 0);
+                    __asm__ volatile("fence rw, rw\nsfence.vma zero, zero" : : : "memory");
+                    __atomic_fetch_add(&stats.faults, 1, __ATOMIC_RELAXED);
+                    ++space->faults;
+                    vm_fast_leave(space);
+                    return 0;
+                }
+                if (frame) page_free(frame);
+                __atomic_fetch_sub(&resident, 1, __ATOMIC_RELAXED);
+            }
+        }
+        vm_fast_leave(space);
+    }
+
     const int error = vm_scope_enter();
     if (error < 0) return error;
     const int result = vm_handle_fault_impl(root, address, cause, pc);
@@ -925,12 +1076,80 @@ int vm_thread_stack_release(uintptr_t root, int slot) {
     int leave = vm_scope_leave(); return leave < 0 ? leave : result;
 }
 int vm_user_executable(uintptr_t root, uintptr_t address, size_t length) {
+    VmSpace *space = vm_fast_try_enter(root);
+    if (space) {
+        const int result = length && !(address & 1U) && accessible_space(space, address, length, PTE_X);
+        vm_fast_leave(space);
+        return result;
+    }
     int error = vm_scope_enter(); if (error < 0) return error;
     int result = vm_user_executable_impl(root, address, length);
     int leave = vm_scope_leave(); return leave < 0 ? leave : result;
 }
 
 long vm_sbrk(uintptr_t root, long increment) {
+    VmSpace *space = vm_fast_try_enter(root);
+    if (space) {
+        const uintptr_t old = space->heap_end;
+        uintptr_t next;
+        if (increment >= 0) {
+            if ((uintptr_t)increment > USER_HEAP_BASE + USER_HEAP_PAGES * PAGE_SIZE - old) {
+                vm_fast_leave(space);
+                return ERR_NO_MEMORY;
+            }
+            next = old + (uintptr_t)increment;
+            space->heap_end = next;
+            vm_fast_leave(space);
+            return (long)old;
+        }
+        const uintptr_t amount = 0UL - (uintptr_t)increment;
+        if (amount > old - USER_HEAP_BASE) {
+            vm_fast_leave(space);
+            return ERR_INVALID;
+        }
+        next = old - amount;
+        const uintptr_t start = (next + PAGE_SIZE - 1) & ~(PAGE_SIZE - 1);
+        int fast_ok = 1;
+        for (uintptr_t at = start; at < old; at += PAGE_SIZE) {
+            const size_t idx = HEAP_FIRST_PAGE + (at - USER_HEAP_BASE) / PAGE_SIZE;
+            const VmPage *page = &space->pages[idx];
+            if (page->slot != 0 || page->pins != 0 ||
+                (page->physical != 0 && *frame_ref(page->physical) != 1)) {
+                fast_ok = 0;
+                break;
+            }
+        }
+        if (fast_ok) {
+            int need_flush = 0;
+            for (uintptr_t at = start; at < old; at += PAGE_SIZE) {
+                const size_t idx = HEAP_FIRST_PAGE + (at - USER_HEAP_BASE) / PAGE_SIZE;
+                VmPage *page = &space->pages[idx];
+                if (page->physical) {
+                    uint64_t *entry = vm_walk(space->root, page_address(idx), 0);
+                    if (entry == 0) vm_panic("Missing resident PTE");
+                    *entry = 0;
+                    need_flush = 1;
+                }
+            }
+            if (need_flush) flush_space(space->root);
+            for (uintptr_t at = start; at < old; at += PAGE_SIZE) {
+                const size_t idx = HEAP_FIRST_PAGE + (at - USER_HEAP_BASE) / PAGE_SIZE;
+                VmPage *page = &space->pages[idx];
+                if (page->physical) {
+                    const uintptr_t phys = page->physical;
+                    *frame_ref(phys) = 0;
+                    __atomic_fetch_sub(&resident, 1, __ATOMIC_RELAXED);
+                    page_free(phys);
+                    *page = (VmPage){0};
+                }
+            }
+            space->heap_end = next;
+            vm_fast_leave(space);
+            return (long)old;
+        }
+        vm_fast_leave(space);
+    }
+
     const int error = vm_scope_enter();
     if (error < 0) return error;
     const long result = vm_sbrk_impl(root, increment);
@@ -939,18 +1158,98 @@ long vm_sbrk(uintptr_t root, long increment) {
 }
 
 int user_readable(uintptr_t root, uintptr_t address, size_t length) {
+    VmSpace *space = vm_fast_try_enter(root);
+    if (space) {
+        const int result = accessible_space(space, address, length, PTE_R);
+        vm_fast_leave(space);
+        return result;
+    }
     if (vm_scope_enter() < 0) return 0;
     const int result = user_readable_impl(root, address, length);
     return vm_scope_leave() < 0 ? 0 : result;
 }
 
 int user_writable(uintptr_t root, uintptr_t address, size_t length) {
+    VmSpace *space = vm_fast_try_enter(root);
+    if (space) {
+        const int result = accessible_space(space, address, length, PTE_R | PTE_W);
+        vm_fast_leave(space);
+        return result;
+    }
     if (vm_scope_enter() < 0) return 0;
     const int result = user_writable_impl(root, address, length);
     return vm_scope_leave() < 0 ? 0 : result;
 }
 
+static int copy_user_fast(uintptr_t root, uintptr_t user, void *buffer, size_t length, int write, int *handled) {
+    *handled = 0;
+    VmSpace *space = vm_fast_try_enter(root);
+    if (!space) return 0;
+    if (!accessible_space(space, user, length, write ? PTE_R | PTE_W : PTE_R)) {
+        vm_fast_leave(space);
+        *handled = 1;
+        return ERR_ADDRESS;
+    }
+    if (length == 0) {
+        vm_fast_leave(space);
+        *handled = 1;
+        return 0;
+    }
+    /* Verify all touched pages are already resident and non-COW before copying. */
+    size_t checked = 0;
+    while (checked < length) {
+        const int index = page_index(space, user + checked);
+        const VmPage *page = &space->pages[index];
+        if (!page->physical) {
+            vm_fast_leave(space);
+            return 0;
+        }
+        if (write) {
+            uint64_t *entry = vm_walk(space->root, page_address((size_t)index), 0);
+            if (!entry || !(*entry & PTE_V) || (*entry & PTE_COW) || *frame_ref(page->physical) != 1) {
+                vm_fast_leave(space);
+                return 0;
+            }
+        }
+        const size_t offset = (user + checked) & (PAGE_SIZE - 1);
+        size_t amount = PAGE_SIZE - offset;
+        if (amount > length - checked) amount = length - checked;
+        checked += amount;
+    }
+    size_t copied = 0;
+    int need_flush = 0;
+    unsigned char *bytes = (unsigned char *)buffer;
+    while (copied < length) {
+        const int index = page_index(space, user + copied);
+        VmPage *page = &space->pages[index];
+        const uintptr_t physical = page->physical;
+        const size_t offset = (user + copied) & (PAGE_SIZE - 1);
+        size_t amount = PAGE_SIZE - offset;
+        if (amount > length - copied) amount = length - copied;
+        for (size_t i = 0; i < amount; ++i) {
+            if (write) ((unsigned char *)physical)[offset + i] = bytes[copied + i];
+            else bytes[copied + i] = ((unsigned char *)physical)[offset + i];
+        }
+        if (write) {
+            page->dirty = 1;
+            uint64_t *entry = vm_walk(space->root, page_address((size_t)index), 0);
+            if (entry && !(*entry & PTE_D)) {
+                *entry |= PTE_D | PTE_A;
+                need_flush = 1;
+            }
+        }
+        copied += amount;
+    }
+    if (need_flush) flush_space(space->root);
+    vm_fast_leave(space);
+    *handled = 1;
+    return 0;
+}
+
 int user_copy_from(uintptr_t root, void *to, uintptr_t from, size_t length) {
+    int handled = 0;
+    const int fast = copy_user_fast(root, from, to, length, 0, &handled);
+    if (handled) return fast;
     const int error = vm_scope_enter();
     if (error < 0) return error;
     const int result = user_copy_from_impl(root, to, from, length);
@@ -959,6 +1258,9 @@ int user_copy_from(uintptr_t root, void *to, uintptr_t from, size_t length) {
 }
 
 int user_copy_to(uintptr_t root, uintptr_t to, const void *from, size_t length) {
+    int handled = 0;
+    const int fast = copy_user_fast(root, to, (void *)from, length, 1, &handled);
+    if (handled) return fast;
     const int error = vm_scope_enter();
     if (error < 0) return error;
     const int result = user_copy_to_impl(root, to, from, length);

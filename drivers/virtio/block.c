@@ -317,11 +317,8 @@ void block_poll(void) {
 int block_poll_pending(void) {
     for (unsigned int i = 0; i < device_count; ++i) {
         if (devices[i].registers == 0) continue;
-        spinlock_acquire(&devices[i].lock);
-        const int pending = devices[i].request_state == BLOCK_REQUEST_IN_FLIGHT ||
-                            devices[i].request_state == BLOCK_REQUEST_RESETTING;
-        spinlock_release(&devices[i].lock);
-        if (pending) return 1;
+        const BlockRequestState st = __atomic_load_n(&devices[i].request_state, __ATOMIC_ACQUIRE);
+        if (st == BLOCK_REQUEST_IN_FLIGHT || st == BLOCK_REQUEST_RESETTING) return 1;
     }
     return 0;
 }

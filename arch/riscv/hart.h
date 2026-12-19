@@ -24,5 +24,6 @@ unsigned hart_spinlock_depth(void);
 _Noreturn void hart_spinlock_panic(const char *lock_name, const char *reason);
 unsigned long hart_online_mask(void);
 void hart_invalidate_remote_tlbs(void);
+void hart_invalidate_remote_tlbs_mask(unsigned long remote_mask);
 #endif
 #endif
